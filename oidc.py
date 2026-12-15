@@ -1,4 +1,5 @@
 import base64
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -12,7 +13,7 @@ from uuid import UUID, uuid4
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from joserfc import jwt
-from joserfc.jwk import KeySet, OctKey
+from joserfc.jwk import KeySet, RSAKey
 import psycopg
 from redis.asyncio import Redis
 
@@ -32,7 +33,8 @@ GOOGLE_HTTP_TIMEOUT_SECONDS = int(os.environ.get("GOOGLE_HTTP_TIMEOUT_SECONDS", 
 TOKEN_GUARD_SESSION_TTL_SECONDS = int(os.environ.get("TOKEN_GUARD_SESSION_TTL_SECONDS", "28800"))
 TOKEN_GUARD_SESSION_COOKIE = os.environ.get("TOKEN_GUARD_SESSION_COOKIE", "tg_session")
 TOKEN_GUARD_AUTHZ_FLOW_COOKIE = os.environ.get("TOKEN_GUARD_AUTHZ_FLOW_COOKIE", "tg_authz_flow")
-TOKEN_GUARD_SIGNING_KEY = os.environ.get("TOKEN_GUARD_SIGNING_KEY", "")
+TOKEN_GUARD_PRIVATE_KEY_B64 = os.environ.get("TOKEN_GUARD_PRIVATE_KEY_B64", "")
+TOKEN_GUARD_KEY_ID = os.environ.get("TOKEN_GUARD_KEY_ID", "")
 TOKEN_GUARD_ISSUER = os.environ.get("TOKEN_GUARD_ISSUER", "http://localhost:3000")
 ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900"))
 ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
@@ -112,11 +114,31 @@ async def consume_authorization_code(
     return payload if isinstance(payload, dict) else None
 
 
+@lru_cache(maxsize=1)
+def token_signing_key() -> RSAKey:
+    if not TOKEN_GUARD_PRIVATE_KEY_B64 or not TOKEN_GUARD_KEY_ID:
+        raise ValueError("Token Guard signing key is not configured")
+    try:
+        pem = base64.b64decode(TOKEN_GUARD_PRIVATE_KEY_B64, validate=True)
+    except ValueError:
+        raise ValueError("Token Guard signing key is invalid") from None
+    return RSAKey.import_key(
+        pem,
+        parameters={"kid": TOKEN_GUARD_KEY_ID, "use": "sig", "alg": "RS256"},
+    )
+
+
+def public_jwks() -> dict[str, list[dict[str, object]]]:
+    return {"keys": [token_signing_key().as_dict(private=False)]}
+
+
 def issue_jwt(claims: dict[str, object], token_type: str) -> str:
-    if len(TOKEN_GUARD_SIGNING_KEY) < 32:
-        raise ValueError("TOKEN_GUARD_SIGNING_KEY must contain at least 32 characters")
-    key = OctKey.import_key(TOKEN_GUARD_SIGNING_KEY)
-    return jwt.encode({"alg": "HS256", "typ": token_type}, claims, key)
+    key = token_signing_key()
+    return jwt.encode(
+        {"alg": "RS256", "typ": token_type, "kid": TOKEN_GUARD_KEY_ID},
+        claims,
+        key,
+    )
 
 
 def get_user_oidc_claims(user_id: str) -> dict[str, object]:

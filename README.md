@@ -9,7 +9,9 @@ The demo client starts the flow at `/authorize`, receives the one-time code at
 short-lived signed access token and, when `openid` was requested, an ID token.
 The demo displays the token values once on its result page. It holds them only
 in process memory for up to 60 seconds and consumes them on the first result
-page request; refreshing cannot retrieve them again. Tokens are not saved to
-Redis or PostgreSQL. Authorization codes, pending transactions, and browser
-sessions are short-lived Redis entries. Users, Google identities, and consent
-audit decisions live in PostgreSQL.
+page request.
+
+Token Guard signs JWTs with RS256 and publishes the public signing key at
+`/.well-known/jwks.json`. Before displaying a successful result, the demo
+verifies the ID token signature and checks its issuer, audience, expiry, and
+nonce.

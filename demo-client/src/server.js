@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySignature } from "node:crypto";
 import { createServer } from "node:http";
 import { createClient } from "redis";
 
@@ -7,6 +7,8 @@ const clientId = process.env.DEMO_CLIENT_ID ?? "demo-client";
 const redirectUri = process.env.DEMO_CLIENT_REDIRECT_URI ?? "http://localhost:5000/callback";
 const authorizeUrl = process.env.TOKEN_GUARD_AUTHORIZE_URL ?? "http://localhost:3000/authorize";
 const tokenUrl = process.env.TOKEN_GUARD_TOKEN_URL ?? "http://localhost:3000/token";
+const jwksUrl = process.env.TOKEN_GUARD_JWKS_URL ?? "http://localhost:3000/.well-known/jwks.json";
+const issuer = process.env.TOKEN_GUARD_ISSUER ?? "http://localhost:3000";
 const scope = process.env.DEMO_CLIENT_SCOPE ?? "openid profile email";
 const transactionTtlSeconds = Number(process.env.DEMO_OAUTH_TRANSACTION_TTL_SECONDS ?? "600");
 const stateCookieName = "tg_demo_state";
@@ -34,6 +36,68 @@ function matches(left, right) {
   const leftBuffer = Buffer.from(left, "utf8");
   const rightBuffer = Buffer.from(right, "utf8");
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function decodeJwtPart(part) {
+  if (!/^[A-Za-z0-9_-]+$/.test(part)) throw new Error("Malformed JWT");
+  const value = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Malformed JWT");
+  return value;
+}
+
+async function validateIdToken(encodedToken, expectedNonce) {
+  if (typeof encodedToken !== "string" || encodedToken.length > 16_384) {
+    throw new Error("Invalid ID token");
+  }
+  const parts = encodedToken.split(".");
+  if (parts.length !== 3 || parts.some((part) => !part)) throw new Error("Malformed ID token");
+  const header = decodeJwtPart(parts[0]);
+  const claims = decodeJwtPart(parts[1]);
+  if (header.alg !== "RS256" || header.typ !== "JWT" || typeof header.kid !== "string" || header.crit) {
+    throw new Error("Unsupported ID token header");
+  }
+
+  const jwksResponse = await fetch(jwksUrl, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!jwksResponse.ok) throw new Error("Could not load signing keys");
+  const jwks = await jwksResponse.json();
+  const key = Array.isArray(jwks?.keys)
+    ? jwks.keys.find((candidate) =>
+      candidate?.kid === header.kid
+      && candidate.kty === "RSA"
+      && candidate.alg === "RS256"
+      && candidate.use === "sig"
+      && typeof candidate.n === "string"
+      && typeof candidate.e === "string")
+    : undefined;
+  if (!key) throw new Error("ID token signing key was not found");
+
+  const signatureValid = verifySignature(
+    "RSA-SHA256",
+    Buffer.from(`${parts[0]}.${parts[1]}`, "ascii"),
+    createPublicKey({ key, format: "jwk" }),
+    Buffer.from(parts[2], "base64url"),
+  );
+  if (!signatureValid) throw new Error("Invalid ID token signature");
+
+  const now = Math.floor(Date.now() / 1000);
+  const audiences = typeof claims.aud === "string"
+    ? [claims.aud]
+    : Array.isArray(claims.aud) && claims.aud.every((value) => typeof value === "string")
+      ? claims.aud
+      : [];
+  if (claims.iss !== issuer || !audiences.includes(clientId)) throw new Error("Invalid ID token issuer or audience");
+  if (audiences.length > 1 && claims.azp !== clientId) throw new Error("Invalid authorized party");
+  if (claims.azp !== undefined && claims.azp !== clientId) throw new Error("Invalid authorized party");
+  if (!Number.isFinite(claims.exp) || claims.exp <= now) throw new Error("Expired ID token");
+  if (!Number.isFinite(claims.iat) || claims.iat > now + 60) throw new Error("Invalid ID token issue time");
+  if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Missing ID token subject");
+  if (typeof expectedNonce !== "string" || !expectedNonce || !matches(claims.nonce ?? "", expectedNonce)) {
+    throw new Error("ID token nonce did not match");
+  }
+  return claims;
 }
 
 function cookieValue(request, name) {
@@ -236,9 +300,8 @@ async function completeAuthorization(request, response, url) {
       finishCallback(response, "error");
       return;
     }
-    if (scope.split(/\s+/).includes("openid") && typeof tokenResponse.id_token !== "string") {
-      finishCallback(response, "error");
-      return;
+    if (scope.split(/\s+/).includes("openid")) {
+      await validateIdToken(tokenResponse.id_token, transaction.nonce);
     }
     issuedTokens = {
       accessToken: tokenResponse.access_token,

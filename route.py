@@ -474,7 +474,12 @@ async def exchange_token(request: Request) -> Response:
         return oidc.oauth_token_error("invalid_request", "Missing required token parameter")
     if len(code) > 4096 or len(code_verifier) > 128:
         return oidc.oauth_token_error("invalid_request", "Invalid token request parameter")
-    if not OAUTH_CLIENT_ID or not OAUTH_REDIRECT_URI or not oidc.TOKEN_GUARD_SIGNING_KEY:
+    if (
+        not OAUTH_CLIENT_ID
+        or not OAUTH_REDIRECT_URI
+        or not oidc.TOKEN_GUARD_PRIVATE_KEY_B64
+        or not oidc.TOKEN_GUARD_KEY_ID
+    ):
         return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
     if client_id != OAUTH_CLIENT_ID:
         return oidc.oauth_token_error("invalid_client", "Unknown client_id", 401)
@@ -552,6 +557,22 @@ async def exchange_token(request: Request) -> Response:
     return JSONResponse(
         content=response_body,
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/.well-known/jwks.json")
+async def json_web_key_set() -> Response:
+    try:
+        jwks = oidc.public_jwks()
+    except ValueError:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Signing key is not configured"},
+            headers={"Cache-Control": "no-store"},
+        )
+    return JSONResponse(
+        content=jwks,
+        headers={"Cache-Control": "public, max-age=300", "Access-Control-Allow-Origin": "*"},
     )
 
 
