@@ -1,3 +1,5 @@
 .env
 __pycache__/
 *.py[cod]
+demo-client/node_modules/
+demo-client/dist/

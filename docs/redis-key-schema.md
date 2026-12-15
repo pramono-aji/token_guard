@@ -10,6 +10,19 @@ are initial local-demo policy and can be tuned later.
 
 ## Keys
 
+### Demo client's OAuth transaction
+
+`tg:demo:oauth:<sha256(client_state)>`
+
+TTL: 10 minutes. The demo client stores the original state, its PKCE verifier,
+and its OIDC nonce here. The state cookie is HttpOnly and SameSite=Lax and is
+cleared when the callback is handled.
+
+After Token Guard returns an authorization code, the demo client stores the
+PKCE verifier under `tg:demo:code:<sha256(authorization_code)>` for 60 seconds.
+The raw code is not stored. No access or refresh tokens are stored by the demo
+client.
+
 ### Pending authorization
 
 `tg:authz:<request_id>`
@@ -25,9 +38,9 @@ TTL: 10 minutes.
   "code_challenge_method": "S256",
   "requested_scopes": ["orders:read"],
   "requested_resources": ["https://api.example.test/orders"],
+  "nonce": "client-oidc-nonce-or-null",
   "user_id": null,
-  "created_at": "2026-12-15T00:00:00.000Z",
-  "consent_csrf_hash": null
+  "created_at": 1797292800
 }
 ```
 
@@ -41,9 +54,12 @@ This browser-flow lookup has the same TTL as the pending authorization. It lets
 the callback and consent page find the correct flow without relying on process
 memory. Clear the cookie and delete this key when the flow completes or expires.
 
-When `/consent` is rendered, generate a one-time CSRF token, store only its
-SHA-256 hash in `consent_csrf_hash`, and include the raw token in the form. On
-POST, compare hashes and consume the token before applying the decision.
+When `/consent` is rendered, generate a one-time CSRF token and include it in
+the form. Store the user ID under
+`tg:consent-csrf:<request_id>:<sha256(csrf_token)>` with the authorization
+request TTL. On POST, retrieve and delete that key once, then verify that its
+user ID matches the active session and pending request before applying the
+decision.
 
 ### Google OIDC transaction
 
@@ -81,7 +97,8 @@ redirect URI; do not log it.
   "code_challenge_method": "S256",
   "granted_scopes": ["orders:read"],
   "granted_resources": ["https://api.example.test/orders"],
-  "issued_at": "2026-12-15T00:00:00.000Z"
+  "nonce": "client-oidc-nonce-or-null",
+  "issued_at": 1797292800
 }
 ```
 

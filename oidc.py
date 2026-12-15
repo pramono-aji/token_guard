@@ -6,13 +6,14 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request as URLRequest, urlopen
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from fastapi import Response
-from fastapi.responses import JSONResponse
+from fastapi import Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from joserfc import jwt
 from joserfc.jwk import KeySet
 import psycopg
+from redis.asyncio import Redis
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -29,6 +30,88 @@ GOOGLE_OIDC_DISCOVERY_URL = os.environ.get("GOOGLE_OIDC_DISCOVERY_URL", "https:/
 GOOGLE_HTTP_TIMEOUT_SECONDS = int(os.environ.get("GOOGLE_HTTP_TIMEOUT_SECONDS", "10"))
 TOKEN_GUARD_SESSION_TTL_SECONDS = int(os.environ.get("TOKEN_GUARD_SESSION_TTL_SECONDS", "28800"))
 TOKEN_GUARD_SESSION_COOKIE = os.environ.get("TOKEN_GUARD_SESSION_COOKIE", "tg_session")
+TOKEN_GUARD_AUTHZ_FLOW_COOKIE = os.environ.get("TOKEN_GUARD_AUTHZ_FLOW_COOKIE", "tg_authz_flow")
+
+
+async def get_session_user_id(request: Request, redis: Redis) -> str | None:
+    session_cookie = request.cookies.get(TOKEN_GUARD_SESSION_COOKIE)
+    if not session_cookie:
+        return None
+    session_key = hashlib.sha256(session_cookie.encode("ascii", errors="ignore")).hexdigest()
+    session_json = await redis.get(f"tg:session:{session_key}")
+    if not session_json:
+        return None
+    try:
+        session = json.loads(session_json)
+    except json.JSONDecodeError:
+        return None
+    user_id = session.get("user_id") if isinstance(session, dict) else None
+    return user_id if isinstance(user_id, str) and user_id else None
+
+
+def authorization_error(
+    error: str, description: str, status_code: int = 400
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": error, "error_description": description},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
+def save_consent_decision(
+    user_id: str, pending: dict[str, object], decision: str
+) -> None:
+    requested_scopes = pending.get("requested_scopes", [])
+    requested_resources = pending.get("requested_resources", [])
+    if not isinstance(requested_scopes, list) or not all(
+        isinstance(item, str) for item in requested_scopes
+    ):
+        raise ValueError("Invalid requested scopes")
+    if not isinstance(requested_resources, list) or not all(
+        isinstance(item, str) for item in requested_resources
+    ):
+        raise ValueError("Invalid requested resources")
+
+    approved = decision == "approved"
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        connection.execute(
+            """
+            INSERT INTO consent_decisions
+                (id, user_id, client_id, decision, requested_scopes, granted_scopes,
+                 requested_resources, granted_resources)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                str(uuid4()),
+                str(UUID(user_id)),
+                pending["client_id"],
+                decision,
+                requested_scopes,
+                requested_scopes if approved else [],
+                requested_resources,
+                requested_resources if approved else [],
+            ),
+        )
+
+
+def clear_authorization_flow_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=TOKEN_GUARD_AUTHZ_FLOW_COOKIE,
+        path="/",
+        secure=GOOGLE_REDIRECT_URI.startswith("https://"),
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def consent_redirect(redirect_uri: str, parameters: dict[str, str]) -> RedirectResponse:
+    separator = "&" if "?" in redirect_uri else "?"
+    return RedirectResponse(
+        url=f"{redirect_uri}{separator}{urlencode(parameters)}",
+        status_code=303,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
 
 
 def fetch_json(url: str, form: dict[str, str] | None = None) -> dict[str, object]:

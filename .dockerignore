@@ -1,4 +1,6 @@
 .git
+demo-client/node_modules
+demo-client/dist
 .env
 __pycache__
 *.py[cod]
