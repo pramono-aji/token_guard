@@ -1,9 +1,11 @@
 import base64
+from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -38,6 +40,8 @@ TOKEN_GUARD_KEY_ID = os.environ.get("TOKEN_GUARD_KEY_ID", "")
 TOKEN_GUARD_ISSUER = os.environ.get("TOKEN_GUARD_ISSUER", "http://localhost:3000")
 ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900"))
 ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
+REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "604800"))
+TOKEN_FAMILY_TTL_SECONDS = int(os.environ.get("TOKEN_FAMILY_TTL_SECONDS", "2592000"))
 
 
 async def get_session_user_id(request: Request, redis: Redis) -> str | None:
@@ -139,6 +143,59 @@ def issue_jwt(claims: dict[str, object], token_type: str) -> str:
         claims,
         key,
     )
+
+
+def store_initial_token_grant(
+    *,
+    user_id: str,
+    client_id: str,
+    scopes: list[str],
+    resources: list[str],
+    audiences: list[str],
+    issued_at: int,
+    access_expires_at: int,
+) -> tuple[str, str]:
+    family_id = uuid4()
+    access_token = "tg_at_" + secrets.token_urlsafe(32)
+    access_hash = hashlib.sha256(access_token.encode("ascii")).digest()
+    refresh_token = "tg_rt_" + secrets.token_urlsafe(32)
+    refresh_hash = hashlib.sha256(refresh_token.encode("ascii")).digest()
+    created_at = datetime.fromtimestamp(issued_at, timezone.utc)
+    family_expires_at = datetime.fromtimestamp(
+        issued_at + TOKEN_FAMILY_TTL_SECONDS, timezone.utc
+    )
+    refresh_expires_at = min(
+        datetime.fromtimestamp(issued_at + REFRESH_TOKEN_TTL_SECONDS, timezone.utc),
+        family_expires_at,
+    )
+
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        connection.execute(
+            """
+            INSERT INTO token_families
+                (id, user_id, client_id, scopes, resources, created_at, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (family_id, UUID(user_id), client_id, scopes, resources, created_at, family_expires_at),
+        )
+        connection.execute(
+            """
+            INSERT INTO refresh_tokens (id, family_id, token_hash, issued_at, expires_at)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (uuid4(), family_id, refresh_hash, created_at, refresh_expires_at),
+        )
+        connection.execute(
+            """
+            INSERT INTO access_tokens (token_hash, family_id, scopes, audiences, issued_at, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (
+                access_hash, family_id, scopes, audiences, created_at,
+                datetime.fromtimestamp(access_expires_at, timezone.utc),
+            ),
+        )
+    return access_token, refresh_token
 
 
 def get_user_oidc_claims(user_id: str) -> dict[str, object]:

@@ -306,6 +306,7 @@ async function completeAuthorization(request, response, url) {
     issuedTokens = {
       accessToken: tokenResponse.access_token,
       idToken: typeof tokenResponse.id_token === "string" ? tokenResponse.id_token : undefined,
+      refreshToken: typeof tokenResponse.refresh_token === "string" ? tokenResponse.refresh_token : undefined,
     };
   } catch {
     process.stdout.write("Token exchange request failed before a valid response\n");
@@ -358,7 +359,14 @@ const server = createServer((request, response) => {
             page(response, 400, "Tokens expired", "The temporary token display expired or was already viewed. Start a new sign-in to view tokens.");
             return;
           }
-          const tokenMarkup = `<p>The tokens were returned by Token Guard and are shown once. Refreshing this page will remove them.</p><h2>Access token</h2><pre class="token-output">${escapeHtml(tokens.accessToken)}</pre>${tokens.idToken ? `<h2>ID token</h2><pre class="token-output">${escapeHtml(tokens.idToken)}</pre>` : ""}<p class="subtle">These values are temporary and were not saved to Redis or PostgreSQL.</p>`;
+          const tokenSections = [
+            ["Access token", tokens.accessToken],
+            ["ID token", tokens.idToken],
+            ["Refresh token", tokens.refreshToken],
+          ].filter(([, value]) => value).map(([label, value]) => (
+            `<h2>${label}</h2><pre class="token-output">${escapeHtml(value)}</pre>`
+          )).join("");
+          const tokenMarkup = `<p>Token Guard returned these values. They are shown once and disappear when you refresh this page.</p>${tokenSections}`;
           page(response, 200, "Authorization complete", tokenMarkup);
           return;
         }

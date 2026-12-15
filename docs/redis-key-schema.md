@@ -105,8 +105,9 @@ At `/token`, check the client, exact redirect URI, PKCE verifier, and expiry,
 then atomically delete the key only if all checks succeed. A Redis Lua script
 performs the check-and-delete so concurrent redemptions cannot both succeed.
 A missing key (including after successful deletion) is rejected as an invalid
-grant. The resulting signed JWTs are returned to the client and are not stored
-by Token Guard.
+grant. Token Guard stores access and refresh token hashes in PostgreSQL and
+returns the raw opaque tokens to the client. When requested, it also returns a
+signed ID token.
 
 ### Token Guard login session
 

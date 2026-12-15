@@ -479,6 +479,11 @@ async def exchange_token(request: Request) -> Response:
         or not OAUTH_REDIRECT_URI
         or not oidc.TOKEN_GUARD_PRIVATE_KEY_B64
         or not oidc.TOKEN_GUARD_KEY_ID
+        or min(
+            oidc.ACCESS_TOKEN_TTL_SECONDS,
+            oidc.REFRESH_TOKEN_TTL_SECONDS,
+            oidc.TOKEN_FAMILY_TTL_SECONDS,
+        ) <= 0
     ):
         return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
     if client_id != OAUTH_CLIENT_ID:
@@ -511,26 +516,13 @@ async def exchange_token(request: Request) -> Response:
 
     now = int(time.time())
     scopes = set(granted_scopes)
-    audience: str | list[str] = granted_resources or [client_id]
-    access_expires = now + oidc.ACCESS_TOKEN_TTL_SECONDS
+    audiences = granted_resources or [client_id]
+    access_ttl = min(oidc.ACCESS_TOKEN_TTL_SECONDS, oidc.TOKEN_FAMILY_TTL_SECONDS)
+    access_expires = now + access_ttl
     try:
-        access_token = oidc.issue_jwt(
-            {
-                "iss": oidc.TOKEN_GUARD_ISSUER,
-                "sub": user_id,
-                "aud": audience,
-                "exp": access_expires,
-                "iat": now,
-                "jti": secrets.token_urlsafe(24),
-                "client_id": client_id,
-                "scope": " ".join(granted_scopes),
-            },
-            "at+jwt",
-        )
         response_body: dict[str, object] = {
-            "access_token": access_token,
             "token_type": "Bearer",
-            "expires_in": oidc.ACCESS_TOKEN_TTL_SECONDS,
+            "expires_in": access_ttl,
             "scope": " ".join(granted_scopes),
         }
         if "openid" in scopes:
@@ -551,6 +543,18 @@ async def exchange_token(request: Request) -> Response:
                     {key: value for key, value in user_claims.items() if key in {"email", "email_verified"}}
                 )
             response_body["id_token"] = oidc.issue_jwt(id_claims, "JWT")
+        access_token, refresh_token = await asyncio.to_thread(
+            oidc.store_initial_token_grant,
+            user_id=user_id,
+            client_id=client_id,
+            scopes=granted_scopes,
+            resources=granted_resources,
+            audiences=audiences,
+            issued_at=now,
+            access_expires_at=access_expires,
+        )
+        response_body["access_token"] = access_token
+        response_body["refresh_token"] = refresh_token
     except Exception:
         return oidc.oauth_token_error("server_error", "Could not issue tokens", 503)
 
