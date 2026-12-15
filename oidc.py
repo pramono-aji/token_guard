@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import json
@@ -11,7 +12,7 @@ from uuid import UUID, uuid4
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from joserfc import jwt
-from joserfc.jwk import KeySet
+from joserfc.jwk import KeySet, OctKey
 import psycopg
 from redis.asyncio import Redis
 
@@ -31,6 +32,10 @@ GOOGLE_HTTP_TIMEOUT_SECONDS = int(os.environ.get("GOOGLE_HTTP_TIMEOUT_SECONDS", 
 TOKEN_GUARD_SESSION_TTL_SECONDS = int(os.environ.get("TOKEN_GUARD_SESSION_TTL_SECONDS", "28800"))
 TOKEN_GUARD_SESSION_COOKIE = os.environ.get("TOKEN_GUARD_SESSION_COOKIE", "tg_session")
 TOKEN_GUARD_AUTHZ_FLOW_COOKIE = os.environ.get("TOKEN_GUARD_AUTHZ_FLOW_COOKIE", "tg_authz_flow")
+TOKEN_GUARD_SIGNING_KEY = os.environ.get("TOKEN_GUARD_SIGNING_KEY", "")
+TOKEN_GUARD_ISSUER = os.environ.get("TOKEN_GUARD_ISSUER", "http://localhost:3000")
+ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900"))
+ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
 
 
 async def get_session_user_id(request: Request, redis: Redis) -> str | None:
@@ -57,6 +62,87 @@ def authorization_error(
         content={"error": error, "error_description": description},
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
+
+
+def oauth_token_error(error: str, description: str, status_code: int = 400) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": error, "error_description": description},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
+async def consume_authorization_code(
+    redis: Redis, code: str, client_id: str, redirect_uri: str, code_verifier: str
+) -> dict[str, object] | None:
+    """Verify code binding and PKCE, consuming the code atomically on success."""
+    if not code or any(
+        char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+        for char in code
+    ):
+        return None
+    if not (43 <= len(code_verifier) <= 128) or any(
+        char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+        for char in code_verifier
+    ):
+        return None
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(code_verifier.encode("ascii")).digest()
+    ).rstrip(b"=").decode("ascii")
+    code_hash = hashlib.sha256(code.encode("ascii")).hexdigest()
+    key = f"tg:code:{code_hash}"
+    script = """
+    local value = redis.call('GET', KEYS[1])
+    if not value then return false end
+    local ok, payload = pcall(cjson.decode, value)
+    if not ok or type(payload) ~= 'table' then return false end
+    if payload.client_id ~= ARGV[1] or payload.redirect_uri ~= ARGV[2]
+       or payload.code_challenge ~= ARGV[3]
+       or payload.code_challenge_method ~= 'S256' then return false end
+    redis.call('DEL', KEYS[1])
+    return value
+    """
+    value = await redis.eval(script, 1, key, client_id, redirect_uri, challenge)
+    if not value:
+        return None
+    try:
+        payload = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def issue_jwt(claims: dict[str, object], token_type: str) -> str:
+    if len(TOKEN_GUARD_SIGNING_KEY) < 32:
+        raise ValueError("TOKEN_GUARD_SIGNING_KEY must contain at least 32 characters")
+    key = OctKey.import_key(TOKEN_GUARD_SIGNING_KEY)
+    return jwt.encode({"alg": "HS256", "typ": token_type}, claims, key)
+
+
+def get_user_oidc_claims(user_id: str) -> dict[str, object]:
+    """Load profile claims from the locally persisted Google user identity."""
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        row = connection.execute(
+            """
+            SELECT u.name, u.email, i.email_verified
+            FROM users AS u
+            LEFT JOIN user_identities AS i ON i.user_id = u.id
+            WHERE u.id = %s
+            ORDER BY i.created_at ASC
+            LIMIT 1
+            """,
+            (str(UUID(user_id)),),
+        ).fetchone()
+    if not row:
+        raise ValueError("User not found")
+    claims: dict[str, object] = {}
+    if row[0] is not None:
+        claims["name"] = row[0]
+    if row[1] is not None:
+        claims["email"] = row[1]
+    if row[2] is not None:
+        claims["email_verified"] = row[2]
+    return claims
 
 
 def save_consent_decision(

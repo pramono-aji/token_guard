@@ -6,18 +6,28 @@ const port = Number(process.env.PORT ?? "5000");
 const clientId = process.env.DEMO_CLIENT_ID ?? "demo-client";
 const redirectUri = process.env.DEMO_CLIENT_REDIRECT_URI ?? "http://localhost:5000/callback";
 const authorizeUrl = process.env.TOKEN_GUARD_AUTHORIZE_URL ?? "http://localhost:3000/authorize";
+const tokenUrl = process.env.TOKEN_GUARD_TOKEN_URL ?? "http://localhost:3000/token";
 const scope = process.env.DEMO_CLIENT_SCOPE ?? "openid profile email";
 const transactionTtlSeconds = Number(process.env.DEMO_OAUTH_TRANSACTION_TTL_SECONDS ?? "600");
-const authorizationCodeTtlSeconds = Number(
-  process.env.DEMO_AUTHORIZATION_CODE_TTL_SECONDS ?? "60",
-);
 const stateCookieName = "tg_demo_state";
+const oneTimeResults = new Map();
+const oneTimeResultTtlMs = 60_000;
 const redis = createClient({ url: process.env.REDIS_URL ?? "redis://localhost:6379/0" });
 redis.on("error", () => undefined);
 
 
 function hash(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character]);
 }
 
 function matches(left, right) {
@@ -64,6 +74,8 @@ function page(response, status, title, message) {
     .copy .button:hover { transform: translateY(-1px); background: #244bc9; }
     .copy .button:focus-visible, .back:focus-visible { outline: 3px solid #8da9ff; outline-offset: 3px; }
     .copy .subtle { margin-top: 15px; color: #8290a4; font-size: 13px; }
+    .copy h2 { margin: 22px 0 8px; color: #43536b; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; }
+    .token-output { max-height: 190px; overflow: auto; margin: 0; padding: 13px; border: 1px solid #e4eaf2; border-radius: 10px; background: #f7f9fc; color: #33445d; font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; }
     .back { display: inline-block; margin-top: 22px; color: #315ce8; font-size: 13px; font-weight: 650; text-decoration: none; }
     .footnote { margin: 18px 4px 0; color: #8793a5; font-size: 12px; text-align: center; }
     @media (max-width: 480px) { .shell { width: min(100% - 24px, 620px); padding-top: 20px; } .brand { margin-bottom: 18px; } main { border-radius: 18px; } }
@@ -93,15 +105,23 @@ function clearStateCookie(response) {
   );
 }
 
-function finishCallback(response, result) {
+function finishCallback(response, result, tokens) {
   const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
+  let resultCookie = result;
+  if (tokens) {
+    const resultId = randomBytes(32).toString("base64url");
+    oneTimeResults.set(resultId, tokens);
+    const timer = setTimeout(() => oneTimeResults.delete(resultId), oneTimeResultTtlMs);
+    timer.unref?.();
+    resultCookie = `tokens:${resultId}`;
+  }
   response.writeHead(303, {
     Location: "/result",
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
     "Set-Cookie": [
       `${stateCookieName}=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax${secure}`,
-      `tg_demo_result=${result}; Path=/result; Max-Age=30; HttpOnly; SameSite=Lax${secure}`,
+      `tg_demo_result=${resultCookie}; Path=/result; Max-Age=30; HttpOnly; SameSite=Lax${secure}`,
     ],
   });
   response.end();
@@ -165,6 +185,7 @@ async function completeAuthorization(request, response, url) {
     return;
   }
   let transaction;
+  let issuedTokens;
   try {
     transaction = JSON.parse(transactionJson);
   } catch {
@@ -180,6 +201,11 @@ async function completeAuthorization(request, response, url) {
 
   const errors = url.searchParams.getAll("error");
   if (errors.length > 0) {
+    if (errors.length !== 1 || url.searchParams.has("code")) {
+      clearStateCookie(response);
+      page(response, 400, "Authorization failed", "Token Guard returned an invalid authorization response.");
+      return;
+    }
     finishCallback(response, "denied");
     return;
   }
@@ -191,28 +217,47 @@ async function completeAuthorization(request, response, url) {
     return;
   }
 
-  const codeKey = `tg:demo:code:${hash(codes[0])}`;
-  const stored = await redis.set(
-    codeKey,
-    JSON.stringify({
-      codeVerifier: transaction.codeVerifier,
-      nonce: transaction.nonce,
-      receivedAt: Math.floor(Date.now() / 1000),
-    }),
-    { EX: authorizationCodeTtlSeconds, NX: true },
-  );
-  if (!stored) {
-    clearStateCookie(response);
-    page(response, 503, "Authorization unavailable", "Could not save the temporary authorization response.");
+  try {
+    const tokenHttpResponse = await fetch(tokenUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: codes[0],
+        redirect_uri: redirectUri,
+        client_id: clientId,
+        code_verifier: transaction.codeVerifier,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const tokenResponse = await tokenHttpResponse.json();
+    if (!tokenHttpResponse.ok || typeof tokenResponse?.access_token !== "string") {
+      process.stdout.write(`Token exchange failed with HTTP ${tokenHttpResponse.status}\n`);
+      finishCallback(response, "error");
+      return;
+    }
+    if (scope.split(/\s+/).includes("openid") && typeof tokenResponse.id_token !== "string") {
+      finishCallback(response, "error");
+      return;
+    }
+    issuedTokens = {
+      accessToken: tokenResponse.access_token,
+      idToken: typeof tokenResponse.id_token === "string" ? tokenResponse.id_token : undefined,
+    };
+  } catch {
+    process.stdout.write("Token exchange request failed before a valid response\n");
+    finishCallback(response, "error");
     return;
   }
-  finishCallback(response, "approved");
+  // Hold tokens only until the first result-page request, then remove them from memory.
+  finishCallback(response, "approved", issuedTokens);
 }
 
 const server = createServer((request, response) => {
   void (async () => {
     try {
       const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+      process.stdout.write(`Demo client request: ${request.method} ${url.pathname}\n`);
       if (request.method !== "GET") {
         response.writeHead(405, { Allow: "GET", "Cache-Control": "no-store" });
         response.end("Method not allowed");
@@ -242,15 +287,29 @@ const server = createServer((request, response) => {
           "Set-Cookie",
           `tg_demo_result=; Path=/result; Max-Age=0; HttpOnly; SameSite=Lax${secure}`,
         );
+        if (result?.startsWith("tokens:")) {
+          const resultId = result.slice("tokens:".length);
+          const tokens = oneTimeResults.get(resultId);
+          oneTimeResults.delete(resultId);
+          if (!tokens?.accessToken) {
+            page(response, 400, "Tokens expired", "The temporary token display expired or was already viewed. Start a new sign-in to view tokens.");
+            return;
+          }
+          const tokenMarkup = `<p>The tokens were returned by Token Guard and are shown once. Refreshing this page will remove them.</p><h2>Access token</h2><pre class="token-output">${escapeHtml(tokens.accessToken)}</pre>${tokens.idToken ? `<h2>ID token</h2><pre class="token-output">${escapeHtml(tokens.idToken)}</pre>` : ""}<p class="subtle">These values are temporary and were not saved to Redis or PostgreSQL.</p>`;
+          page(response, 200, "Authorization complete", tokenMarkup);
+          return;
+        }
         if (result === "approved") {
           page(
             response,
             200,
             "Authorization complete",
-            "The authorization code was received and saved briefly for the future token exchange. No tokens were requested or stored.",
+            "The authorization code was exchanged successfully. The demo client did not store either token.",
           );
         } else if (result === "denied") {
           page(response, 200, "Authorization denied", "You denied the requested access.");
+        } else if (result === "error") {
+          page(response, 400, "Token exchange failed", "Token Guard could not exchange the authorization code. Start a new sign-in and try again.");
         } else {
           page(response, 400, "Authorization response unavailable", "Start a new sign-in from the demo client.");
         }

@@ -18,10 +18,9 @@ TTL: 10 minutes. The demo client stores the original state, its PKCE verifier,
 and its OIDC nonce here. The state cookie is HttpOnly and SameSite=Lax and is
 cleared when the callback is handled.
 
-After Token Guard returns an authorization code, the demo client stores the
-PKCE verifier under `tg:demo:code:<sha256(authorization_code)>` for 60 seconds.
-The raw code is not stored. No access or refresh tokens are stored by the demo
-client.
+After Token Guard returns an authorization code, the demo client immediately
+posts it with its PKCE verifier to `/token`. It does not persist the returned
+access or ID token.
 
 ### Pending authorization
 
@@ -104,9 +103,10 @@ redirect URI; do not log it.
 
 At `/token`, check the client, exact redirect URI, PKCE verifier, and expiry,
 then atomically delete the key only if all checks succeed. A Redis Lua script
-or equivalent transaction must perform the check-and-delete so concurrent
-redemptions cannot both succeed. A missing key (including after successful
-deletion) is rejected as an invalid grant.
+performs the check-and-delete so concurrent redemptions cannot both succeed.
+A missing key (including after successful deletion) is rejected as an invalid
+grant. The resulting signed JWTs are returned to the client and are not stored
+by Token Guard.
 
 ### Token Guard login session
 

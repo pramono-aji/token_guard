@@ -10,6 +10,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY route.py oidc.py migration.py ./
 COPY migrations ./migrations
+COPY templates ./templates
+COPY static ./static
 
 EXPOSE 3000
 CMD ["uvicorn", "route:app", "--host", "0.0.0.0", "--port", "3000"]

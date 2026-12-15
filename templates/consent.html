@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Review access · Token Guard</title>
+  <link rel="stylesheet" href="/static/consent.css">
+  <script src="/static/consent.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="brand">
+      <span class="mark" aria-hidden="true">TG</span>
+      <span>Token Guard</span>
+      <small>SECURE AUTHORIZATION</small>
+    </header>
+    <main class="card">
+      <p class="eyebrow">Permission request</p>
+      <h1>Review access</h1>
+      <p class="lead">
+        <span class="client" aria-hidden="true">APP</span>
+        <span><strong>{{CLIENT_ID}}</strong> is requesting access to your account.</span>
+      </p>
+      <div class="permissions">
+        <section class="permission">
+          <h2>Requested scopes</h2>
+          <ul>{{SCOPE_ITEMS}}</ul>
+        </section>
+        <section class="permission">
+          <h2>Resources</h2>
+          <ul>{{RESOURCE_ITEMS}}</ul>
+        </section>
+      </div>
+      <div class="privacy">
+        <span aria-hidden="true">●</span>
+        <span>Approve only if you recognize this application. You can deny the request and return to the app.</span>
+      </div>
+      <form id="consent-form" method="post" action="/consent">
+        <input type="hidden" name="request_id" value="{{REQUEST_ID}}">
+        <input type="hidden" name="csrf_token" value="{{CSRF_TOKEN}}">
+        <div class="actions">
+          <button class="deny" type="submit" name="decision" value="denied">Deny</button>
+          <button class="approve" type="submit" name="decision" value="approved">Approve access</button>
+        </div>
+      </form>
+      <p id="submit-feedback" class="submit-feedback" role="status" hidden></p>
+    </main>
+    <p class="footer">Your choice is recorded by Token Guard. Approval returns an authorization code to the registered app.</p>
+  </div>
+</body>
+</html>

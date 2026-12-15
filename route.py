@@ -9,11 +9,13 @@ import os
 import re
 import secrets
 import time
+from pathlib import Path
 from typing import AsyncIterator
 from urllib.parse import parse_qs, urlencode
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 import oidc
 from migration import apply_migrations
 import psycopg
@@ -33,7 +35,10 @@ AUTHORIZATION_REQUEST_TTL_SECONDS = int(
     os.environ.get("AUTHORIZATION_REQUEST_TTL_SECONDS", "600")
 )
 AUTHORIZATION_CODE_TTL_SECONDS = int(os.environ.get("AUTHORIZATION_CODE_TTL_SECONDS", "60"))
+TOKEN_ENDPOINT_MAX_BODY_BYTES = 16_384
 PKCE_CHALLENGE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
+BASE_DIRECTORY = Path(__file__).resolve().parent
+CONSENT_TEMPLATE = (BASE_DIRECTORY / "templates" / "consent.html").read_text(encoding="utf-8")
 redis = Redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
 
 
@@ -48,6 +53,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Token Guard", docs_url=None, redoc_url=None, lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=BASE_DIRECTORY / "static"), name="static")
 
 
 @app.get("/authorize")
@@ -276,50 +282,23 @@ async def show_consent(request: Request) -> Response:
     if not isinstance(resources, list) or not all(isinstance(value, str) for value in resources):
         return oidc.authorization_error("invalid_request", "Invalid requested resources")
     scope_items = "".join(f"<li>{html.escape(scope)}</li>" for scope in scopes) or "<li>None</li>"
-    resource_items = "".join(
-        f"<li>{html.escape(resource)}</li>" for resource in resources
-    ) or "<li>None</li>"
-    client_id = html.escape(str(pending.get("client_id", "")))
-    page = (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<meta name="color-scheme" content="light"><title>Review access · Token Guard</title>'
-        "<style>"
-        ":root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#19263a;background:#f3f6fb;font-synthesis:none}"
-        "*{box-sizing:border-box}body{min-height:100vh;margin:0;background:radial-gradient(ellipse at 82% 0%,#e1eaff 0,transparent 44%),#f3f6fb}"
-        ".shell{width:min(100% - 32px,680px);margin:0 auto;padding:30px 0}.brand{display:flex;align-items:center;gap:11px;margin:0 0 24px;color:#34435a;font-size:14px;font-weight:700}"
-        ".mark{display:grid;width:35px;height:35px;place-items:center;border-radius:11px;background:#315ce8;color:white;font-size:12px;font-weight:800;box-shadow:0 5px 14px #315ce833}.brand small{margin-left:auto;color:#7e8ba0;font-size:10px;letter-spacing:.13em}"
-        ".card{padding:clamp(24px,5vw,42px);border:1px solid #e4eaf2;border-radius:22px;background:white;box-shadow:0 22px 70px #29476f12}.eyebrow{margin:0 0 10px;color:#315ce8;font-size:11px;font-weight:800;letter-spacing:.14em;text-transform:uppercase}"
-        "h1{margin:0;color:#172438;font-size:clamp(28px,5vw,36px);line-height:1.12;letter-spacing:-.04em}.lead{display:flex;align-items:center;gap:12px;margin:22px 0 26px;color:#607087;font-size:15px;line-height:1.55}"
-        ".client{display:grid;flex:none;width:42px;height:42px;place-items:center;border:1px solid #e3e9f2;border-radius:13px;background:#f7f9fc;color:#52627a;font-size:10px;font-weight:800;letter-spacing:.05em}.lead strong{color:#23334b}"
-        ".permissions{display:grid;grid-template-columns:1fr 1fr;gap:14px}.permission{min-width:0;padding:17px;border:1px solid #e7ecf3;border-radius:15px;background:#fbfcfe}h2{margin:0 0 13px;color:#43536b;font-size:12px;font-weight:750;letter-spacing:.04em;text-transform:uppercase}"
-        "ul{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}li{max-width:100%;overflow-wrap:anywhere;padding:7px 10px;border:1px solid #e5eaf2;border-radius:9px;background:white;color:#33445d;font-size:12px;line-height:1.35}"
-        ".privacy{display:flex;gap:10px;margin:18px 0 22px;padding:13px 14px;border-radius:12px;background:#f2f6ff;color:#65758e;font-size:12px;line-height:1.55}.privacy b{color:#3f5270}"
-        ".actions{display:flex;gap:10px}.actions button{flex:1;min-height:46px;padding:11px 14px;border:1px solid transparent;border-radius:11px;font:inherit;font-size:14px;font-weight:700;cursor:pointer;transition:background .15s ease,transform .15s ease}.actions button:hover{transform:translateY(-1px)}"
-        ".approve{background:#315ce8;color:white;box-shadow:0 7px 16px #315ce82b}.approve:hover{background:#244bc9}.deny{border-color:#dfe5ee!important;background:white;color:#54637a}.deny:hover{background:#f5f7fa}.actions button:focus-visible{outline:3px solid #8da9ff;outline-offset:3px}"
-        ".footer{margin:17px 2px 0;color:#8a96a8;font-size:11px;line-height:1.5}@media(max-width:520px){.shell{width:min(100% - 22px,680px);padding-top:20px}.brand{margin-bottom:17px}.card{border-radius:18px}.permissions{grid-template-columns:1fr}.actions{flex-direction:column-reverse}}"
-        "</style></head><body><div class="
-        '"shell"><header class="brand"><span class="mark" aria-hidden="true">TG</span>'
-        "<span>Token Guard</span><small>SECURE AUTHORIZATION</small></header>"
-        '<main class="card"><p class="eyebrow">Permission request</p>'
-        "<h1>Review access</h1>"
-        f'<p class="lead"><span class="client" aria-hidden="true">APP</span><span><strong>{client_id}</strong> is requesting access to your account.</span></p>'
-        '<div class="permissions"><section class="permission"><h2>Requested scopes</h2>'
-        f'<ul>{scope_items}</ul></section><section class="permission"><h2>Resources</h2><ul>{resource_items}</ul></section></div>'
-        '<div class="privacy"><span aria-hidden="true">●</span><span>Approve only if you recognize this application. You can deny the request and return to the app.</span></div>'
-        '<form method="post" action="/consent">'
-        f'<input type="hidden" name="request_id" value="{html.escape(request_id)}">'
-        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">'
-        '<div class="actions"><button class="deny" type="submit" name="decision" value="denied">Deny</button>'
-        '<button class="approve" type="submit" name="decision" value="approved">Approve access</button></div>'
-        '</form></main><p class="footer">Your choice is recorded by Token Guard. Approval returns an authorization code to the registered app.</p></div></body></html>'
-    )
+    resource_items = "".join(f"<li>{html.escape(resource)}</li>" for resource in resources) or "<li>None</li>"
+    replacements = {
+        "{{CLIENT_ID}}": html.escape(str(pending.get("client_id", ""))),
+        "{{SCOPE_ITEMS}}": scope_items,
+        "{{RESOURCE_ITEMS}}": resource_items,
+        "{{REQUEST_ID}}": html.escape(request_id, quote=True),
+        "{{CSRF_TOKEN}}": html.escape(csrf_token, quote=True),
+    }
+    page = CONSENT_TEMPLATE
+    for placeholder, value in replacements.items():
+        page = page.replace(placeholder, value)
     return HTMLResponse(
         content=page,
         headers={
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         },
     )
 
@@ -450,8 +429,130 @@ async def submit_consent(request: Request) -> Response:
             str(pending["redirect_uri"]),
             {"error": "access_denied", "state": str(pending["client_state"])},
         )
+    if "application/json" in request.headers.get("accept", "").lower():
+        response = JSONResponse(
+            content={"redirect_url": redirect.headers["location"]},
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer"},
+        )
+        oidc.clear_authorization_flow_cookie(response)
+        return response
+
     oidc.clear_authorization_flow_cookie(redirect)
     return redirect
+
+
+@app.post("/token")
+async def exchange_token(request: Request) -> Response:
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/x-www-form-urlencoded":
+        return oidc.oauth_token_error("invalid_request", "Expected application/x-www-form-urlencoded")
+    body = await request.body()
+    if len(body) > TOKEN_ENDPOINT_MAX_BODY_BYTES:
+        return oidc.oauth_token_error("invalid_request", "Token request is too large")
+    try:
+        form = parse_qs(
+            body.decode("utf-8"),
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=8,
+        )
+    except (UnicodeDecodeError, ValueError):
+        return oidc.oauth_token_error("invalid_request", "Invalid token request")
+
+    allowed = {"grant_type", "code", "redirect_uri", "client_id", "code_verifier"}
+    if set(form) - allowed or any(len(values) != 1 for values in form.values()):
+        return oidc.oauth_token_error("invalid_request", "Unknown or repeated token parameter")
+    if "grant_type" not in form:
+        return oidc.oauth_token_error("invalid_request", "Missing grant_type")
+    if form["grant_type"][0] != "authorization_code":
+        return oidc.oauth_token_error("unsupported_grant_type", "Only authorization_code is supported")
+    code = form.get("code", [""])[0]
+    client_id = form.get("client_id", [""])[0]
+    redirect_uri = form.get("redirect_uri", [""])[0]
+    code_verifier = form.get("code_verifier", [""])[0]
+    if not all((code, client_id, redirect_uri, code_verifier)):
+        return oidc.oauth_token_error("invalid_request", "Missing required token parameter")
+    if len(code) > 4096 or len(code_verifier) > 128:
+        return oidc.oauth_token_error("invalid_request", "Invalid token request parameter")
+    if not OAUTH_CLIENT_ID or not OAUTH_REDIRECT_URI or not oidc.TOKEN_GUARD_SIGNING_KEY:
+        return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
+    if client_id != OAUTH_CLIENT_ID:
+        return oidc.oauth_token_error("invalid_client", "Unknown client_id", 401)
+    if redirect_uri != OAUTH_REDIRECT_URI:
+        return oidc.oauth_token_error("invalid_grant", "redirect_uri does not match")
+
+    try:
+        grant = await oidc.consume_authorization_code(
+            redis, code, client_id, redirect_uri, code_verifier
+        )
+    except RedisError:
+        return oidc.oauth_token_error("server_error", "Authorization service unavailable", 503)
+    if not grant:
+        return oidc.oauth_token_error("invalid_grant", "Authorization code is invalid or expired")
+
+    user_id = grant.get("user_id")
+    granted_scopes = grant.get("granted_scopes", [])
+    granted_resources = grant.get("granted_resources", [])
+    nonce = grant.get("nonce")
+    if (
+        not isinstance(user_id, str)
+        or not isinstance(granted_scopes, list)
+        or not all(isinstance(value, str) for value in granted_scopes)
+        or not isinstance(granted_resources, list)
+        or not all(isinstance(value, str) for value in granted_resources)
+        or (nonce is not None and not isinstance(nonce, str))
+    ):
+        return oidc.oauth_token_error("invalid_grant", "Authorization code data is invalid")
+
+    now = int(time.time())
+    scopes = set(granted_scopes)
+    audience: str | list[str] = granted_resources or [client_id]
+    access_expires = now + oidc.ACCESS_TOKEN_TTL_SECONDS
+    try:
+        access_token = oidc.issue_jwt(
+            {
+                "iss": oidc.TOKEN_GUARD_ISSUER,
+                "sub": user_id,
+                "aud": audience,
+                "exp": access_expires,
+                "iat": now,
+                "jti": secrets.token_urlsafe(24),
+                "client_id": client_id,
+                "scope": " ".join(granted_scopes),
+            },
+            "at+jwt",
+        )
+        response_body: dict[str, object] = {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": oidc.ACCESS_TOKEN_TTL_SECONDS,
+            "scope": " ".join(granted_scopes),
+        }
+        if "openid" in scopes:
+            user_claims = await asyncio.to_thread(oidc.get_user_oidc_claims, user_id)
+            id_claims: dict[str, object] = {
+                "iss": oidc.TOKEN_GUARD_ISSUER,
+                "sub": user_id,
+                "aud": client_id,
+                "exp": now + oidc.ID_TOKEN_TTL_SECONDS,
+                "iat": now,
+            }
+            if nonce is not None:
+                id_claims["nonce"] = nonce
+            if "profile" in scopes:
+                id_claims.update({key: value for key, value in user_claims.items() if key == "name"})
+            if "email" in scopes:
+                id_claims.update(
+                    {key: value for key, value in user_claims.items() if key in {"email", "email_verified"}}
+                )
+            response_body["id_token"] = oidc.issue_jwt(id_claims, "JWT")
+    except Exception:
+        return oidc.oauth_token_error("server_error", "Could not issue tokens", 503)
+
+    return JSONResponse(
+        content=response_body,
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
 
 
 @app.post("/logout")
