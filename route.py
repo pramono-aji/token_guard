@@ -38,6 +38,36 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Token Guard", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
+@app.post("/logout")
+async def logout(request: Request) -> Response:
+    session_cookie = request.cookies.get(oidc.TOKEN_GUARD_SESSION_COOKIE)
+    response = JSONResponse(
+        status_code=200,
+        content={"status": "signed_out"},
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+    if session_cookie:
+        session_key = hashlib.sha256(session_cookie.encode("utf-8")).hexdigest()
+        try:
+            await redis.delete(f"tg:session:{session_key}")
+        except RedisError:
+            response = JSONResponse(
+                status_code=503,
+                content={"error": "Logout service is unavailable"},
+                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            )
+
+    response.delete_cookie(
+        key=oidc.TOKEN_GUARD_SESSION_COOKIE,
+        path="/",
+        secure=oidc.GOOGLE_REDIRECT_URI.startswith("https://"),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
 @app.get("/login")
 async def start_google_login() -> Response:
     if not oidc.GOOGLE_CLIENT_ID or not oidc.GOOGLE_CLIENT_SECRET:
