@@ -459,26 +459,25 @@ async def exchange_token(request: Request) -> Response:
     except (UnicodeDecodeError, ValueError):
         return oidc.oauth_token_error("invalid_request", "Invalid token request")
 
-    allowed = {"grant_type", "code", "redirect_uri", "client_id", "code_verifier"}
-    if set(form) - allowed or any(len(values) != 1 for values in form.values()):
-        return oidc.oauth_token_error("invalid_request", "Unknown or repeated token parameter")
-    if "grant_type" not in form:
+    if any(len(values) != 1 for values in form.values()):
+        return oidc.oauth_token_error("invalid_request", "Repeated token parameter")
+    grant_type = form.get("grant_type", [""])[0]
+    if not grant_type:
         return oidc.oauth_token_error("invalid_request", "Missing grant_type")
-    if form["grant_type"][0] != "authorization_code":
-        return oidc.oauth_token_error("unsupported_grant_type", "Only authorization_code is supported")
-    code = form.get("code", [""])[0]
+    grant_parameters = {
+        "authorization_code": {"code", "redirect_uri", "code_verifier"},
+        "refresh_token": {"refresh_token", "scope"},
+    }
+    if grant_type not in grant_parameters:
+        return oidc.oauth_token_error("unsupported_grant_type", "Unsupported grant_type")
+    if set(form) - grant_parameters[grant_type] - {"grant_type", "client_id"}:
+        return oidc.oauth_token_error("invalid_request", "Unknown token parameter")
+
     client_id = form.get("client_id", [""])[0]
-    redirect_uri = form.get("redirect_uri", [""])[0]
-    code_verifier = form.get("code_verifier", [""])[0]
-    if not all((code, client_id, redirect_uri, code_verifier)):
-        return oidc.oauth_token_error("invalid_request", "Missing required token parameter")
-    if len(code) > 4096 or len(code_verifier) > 128:
-        return oidc.oauth_token_error("invalid_request", "Invalid token request parameter")
+    if not client_id:
+        return oidc.oauth_token_error("invalid_request", "Missing client_id")
     if (
         not OAUTH_CLIENT_ID
-        or not OAUTH_REDIRECT_URI
-        or not oidc.TOKEN_GUARD_PRIVATE_KEY_B64
-        or not oidc.TOKEN_GUARD_KEY_ID
         or min(
             oidc.ACCESS_TOKEN_TTL_SECONDS,
             oidc.REFRESH_TOKEN_TTL_SECONDS,
@@ -488,6 +487,38 @@ async def exchange_token(request: Request) -> Response:
         return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
     if client_id != OAUTH_CLIENT_ID:
         return oidc.oauth_token_error("invalid_client", "Unknown client_id", 401)
+
+    if grant_type == "refresh_token":
+        refresh_token = form.get("refresh_token", [""])[0]
+        if not refresh_token:
+            return oidc.oauth_token_error("invalid_request", "Missing refresh_token")
+        if len(refresh_token) > 4096:
+            return oidc.oauth_token_error("invalid_grant", "Invalid or expired refresh token")
+        requested_scopes = list(dict.fromkeys(form.get("scope", [""])[0].split()))
+        try:
+            refreshed = await asyncio.to_thread(
+                oidc.rotate_refresh_token, client_id, refresh_token, requested_scopes
+            )
+        except oidc.InvalidRefreshScope:
+            return oidc.oauth_token_error("invalid_scope", "Requested scope exceeds the original grant")
+        except psycopg.Error:
+            return oidc.oauth_token_error("server_error", "Token service unavailable", 503)
+        if refreshed is None:
+            return oidc.oauth_token_error("invalid_grant", "Invalid or expired refresh token")
+        return JSONResponse(
+            content=refreshed,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    code = form.get("code", [""])[0]
+    redirect_uri = form.get("redirect_uri", [""])[0]
+    code_verifier = form.get("code_verifier", [""])[0]
+    if not all((code, redirect_uri, code_verifier)):
+        return oidc.oauth_token_error("invalid_request", "Missing required token parameter")
+    if len(code) > 4096 or len(code_verifier) > 128:
+        return oidc.oauth_token_error("invalid_request", "Invalid token request parameter")
+    if not OAUTH_REDIRECT_URI or not oidc.TOKEN_GUARD_PRIVATE_KEY_B64 or not oidc.TOKEN_GUARD_KEY_ID:
+        return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
     if redirect_uri != OAUTH_REDIRECT_URI:
         return oidc.oauth_token_error("invalid_grant", "redirect_uri does not match")
 
@@ -543,7 +574,7 @@ async def exchange_token(request: Request) -> Response:
                     {key: value for key, value in user_claims.items() if key in {"email", "email_verified"}}
                 )
             response_body["id_token"] = oidc.issue_jwt(id_claims, "JWT")
-        access_token, refresh_token = await asyncio.to_thread(
+        access_token, refresh_token, refresh_expires_at = await asyncio.to_thread(
             oidc.store_initial_token_grant,
             user_id=user_id,
             client_id=client_id,
@@ -555,6 +586,7 @@ async def exchange_token(request: Request) -> Response:
         )
         response_body["access_token"] = access_token
         response_body["refresh_token"] = refresh_token
+        response_body["refresh_token_expires_at"] = refresh_expires_at
     except Exception:
         return oidc.oauth_token_error("server_error", "Could not issue tokens", 503)
 

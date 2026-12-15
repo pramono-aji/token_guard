@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySignature } from "node:crypto";
+import { createCipheriv, createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySignature } from "node:crypto";
 import { createServer } from "node:http";
 import { createClient } from "redis";
 
@@ -12,6 +12,12 @@ const issuer = process.env.TOKEN_GUARD_ISSUER ?? "http://localhost:3000";
 const scope = process.env.DEMO_CLIENT_SCOPE ?? "openid profile email";
 const transactionTtlSeconds = Number(process.env.DEMO_OAUTH_TRANSACTION_TTL_SECONDS ?? "600");
 const stateCookieName = "tg_demo_state";
+const sessionCookieName = "tg_demo_session";
+const sessionKeyB64 = process.env.DEMO_SESSION_ENCRYPTION_KEY_B64 ?? "";
+const sessionEncryptionKey = Buffer.from(sessionKeyB64, "base64");
+if (sessionEncryptionKey.length !== 32 || sessionEncryptionKey.toString("base64") !== sessionKeyB64) {
+  throw new Error("DEMO_SESSION_ENCRYPTION_KEY_B64 must be a base64-encoded 32-byte key");
+}
 const oneTimeResults = new Map();
 const oneTimeResultTtlMs = 60_000;
 const redis = createClient({ url: process.env.REDIS_URL ?? "redis://localhost:6379/0" });
@@ -20,6 +26,27 @@ redis.on("error", () => undefined);
 
 function hash(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+async function storeDemoSession(session, refreshExpiresAt) {
+  if (refreshExpiresAt <= Math.floor(Date.now() / 1000)) {
+    throw new Error("Refresh token expired before session creation");
+  }
+  const sessionId = randomBytes(32).toString("base64url");
+  const redisKey = `tg:demo:session:${hash(sessionId)}`;
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", sessionEncryptionKey, iv);
+  cipher.setAAD(Buffer.from(redisKey, "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(session), "utf8"), cipher.final()]);
+  const record = JSON.stringify({
+    version: 1,
+    iv: iv.toString("base64url"),
+    tag: cipher.getAuthTag().toString("base64url"),
+    ciphertext: ciphertext.toString("base64url"),
+  });
+  const saved = await redis.set(redisKey, record, { EXAT: refreshExpiresAt, NX: true });
+  if (saved !== "OK") throw new Error("Could not store demo session");
+  return sessionId;
 }
 
 function escapeHtml(value) {
@@ -169,7 +196,7 @@ function clearStateCookie(response) {
   );
 }
 
-function finishCallback(response, result, tokens) {
+function finishCallback(response, result, tokens, sessionCookie) {
   const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
   let resultCookie = result;
   if (tokens) {
@@ -186,6 +213,7 @@ function finishCallback(response, result, tokens) {
     "Set-Cookie": [
       `${stateCookieName}=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax${secure}`,
       `tg_demo_result=${resultCookie}; Path=/result; Max-Age=30; HttpOnly; SameSite=Lax${secure}`,
+      ...(sessionCookie ? [sessionCookie] : []),
     ],
   });
   response.end();
@@ -249,7 +277,6 @@ async function completeAuthorization(request, response, url) {
     return;
   }
   let transaction;
-  let issuedTokens;
   try {
     transaction = JSON.parse(transactionJson);
   } catch {
@@ -282,6 +309,7 @@ async function completeAuthorization(request, response, url) {
   }
 
   try {
+    const exchangeStartedAt = Math.floor(Date.now() / 1000);
     const tokenHttpResponse = await fetch(tokenUrl, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
@@ -300,21 +328,34 @@ async function completeAuthorization(request, response, url) {
       finishCallback(response, "error");
       return;
     }
-    if (scope.split(/\s+/).includes("openid")) {
-      await validateIdToken(tokenResponse.id_token, transaction.nonce);
+    const { access_token, refresh_token, expires_in, refresh_token_expires_at, id_token } = tokenResponse;
+    if (!access_token || typeof refresh_token !== "string" || !refresh_token
+        || !Number.isSafeInteger(expires_in) || expires_in <= 0
+        || !Number.isSafeInteger(refresh_token_expires_at)) {
+      throw new Error("Token exchange did not return valid session credentials");
     }
-    issuedTokens = {
-      accessToken: tokenResponse.access_token,
-      idToken: typeof tokenResponse.id_token === "string" ? tokenResponse.id_token : undefined,
-      refreshToken: typeof tokenResponse.refresh_token === "string" ? tokenResponse.refresh_token : undefined,
-    };
+    const identity = scope.split(/\s+/).includes("openid")
+      ? await validateIdToken(id_token, transaction.nonce)
+      : undefined;
+    const sessionId = await storeDemoSession({
+      accessToken: access_token,
+      refreshToken: refresh_token,
+      accessExpiresAt: exchangeStartedAt + expires_in,
+      refreshExpiresAt: refresh_token_expires_at,
+      userId: identity?.sub,
+    }, refresh_token_expires_at);
+    const maxAge = Math.max(0, refresh_token_expires_at - Math.floor(Date.now() / 1000));
+    const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
+    const sessionCookie = `${sessionCookieName}=${sessionId}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`;
+    finishCallback(response, "approved", {
+      accessToken: access_token,
+      idToken: id_token,
+      refreshToken: refresh_token,
+    }, sessionCookie);
   } catch {
-    process.stdout.write("Token exchange request failed before a valid response\n");
+    process.stdout.write("Demo authorization could not establish a session\n");
     finishCallback(response, "error");
-    return;
   }
-  // Hold tokens only until the first result-page request, then remove them from memory.
-  finishCallback(response, "approved", issuedTokens);
 }
 
 const server = createServer((request, response) => {
@@ -375,7 +416,7 @@ const server = createServer((request, response) => {
             response,
             200,
             "Authorization complete",
-            "The authorization code was exchanged successfully. The demo client did not store either token.",
+            "The authorization code was exchanged successfully.",
           );
         } else if (result === "denied") {
           page(response, 200, "Authorization denied", "You denied the requested access.");

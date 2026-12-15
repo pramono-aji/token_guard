@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
 import hmac
@@ -154,20 +154,10 @@ def store_initial_token_grant(
     audiences: list[str],
     issued_at: int,
     access_expires_at: int,
-) -> tuple[str, str]:
+) -> tuple[str, str, int]:
     family_id = uuid4()
-    access_token = "tg_at_" + secrets.token_urlsafe(32)
-    access_hash = hashlib.sha256(access_token.encode("ascii")).digest()
-    refresh_token = "tg_rt_" + secrets.token_urlsafe(32)
-    refresh_hash = hashlib.sha256(refresh_token.encode("ascii")).digest()
     created_at = datetime.fromtimestamp(issued_at, timezone.utc)
-    family_expires_at = datetime.fromtimestamp(
-        issued_at + TOKEN_FAMILY_TTL_SECONDS, timezone.utc
-    )
-    refresh_expires_at = min(
-        datetime.fromtimestamp(issued_at + REFRESH_TOKEN_TTL_SECONDS, timezone.utc),
-        family_expires_at,
-    )
+    family_expires_at = created_at + timedelta(seconds=TOKEN_FAMILY_TTL_SECONDS)
 
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
         connection.execute(
@@ -178,24 +168,132 @@ def store_initial_token_grant(
             """,
             (family_id, UUID(user_id), client_id, scopes, resources, created_at, family_expires_at),
         )
-        connection.execute(
+        return _insert_token_pair(
+            connection,
+            family_id=family_id,
+            scopes=scopes,
+            audiences=audiences,
+            issued_at=created_at,
+            family_expires_at=family_expires_at,
+            access_expires_at=datetime.fromtimestamp(access_expires_at, timezone.utc),
+        )
+
+
+def _insert_token_pair(
+    connection: psycopg.Connection,
+    *,
+    family_id: UUID,
+    scopes: list[str],
+    audiences: list[str],
+    issued_at: datetime,
+    family_expires_at: datetime,
+    access_expires_at: datetime,
+    parent_id: UUID | None = None,
+) -> tuple[str, str, int]:
+    access_token = "tg_at_" + secrets.token_urlsafe(32)
+    refresh_token = "tg_rt_" + secrets.token_urlsafe(32)
+    refresh_expires_at = min(
+        issued_at + timedelta(seconds=REFRESH_TOKEN_TTL_SECONDS),
+        family_expires_at,
+    )
+    connection.execute(
+        """
+        INSERT INTO refresh_tokens (id, family_id, parent_id, token_hash, issued_at, expires_at)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (uuid4(), family_id, parent_id, hashlib.sha256(refresh_token.encode("ascii")).digest(),
+         issued_at, refresh_expires_at),
+    )
+    connection.execute(
+        """
+        INSERT INTO access_tokens (token_hash, family_id, scopes, audiences, issued_at, expires_at)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (hashlib.sha256(access_token.encode("ascii")).digest(), family_id, scopes, audiences,
+         issued_at, access_expires_at),
+    )
+    return access_token, refresh_token, int(refresh_expires_at.timestamp())
+
+
+class InvalidRefreshScope(ValueError):
+    pass
+
+
+def rotate_refresh_token(
+    client_id: str, refresh_token: str, requested_scopes: list[str]
+) -> dict[str, object] | None:
+    token_hash = hashlib.sha256(refresh_token.encode("utf-8")).digest()
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        # Lock the family first, then read the token state after acquiring the lock.
+        family = connection.execute(
             """
-            INSERT INTO refresh_tokens (id, family_id, token_hash, issued_at, expires_at)
-            VALUES (%s, %s, %s, %s, %s)
+            SELECT f.id, f.scopes, f.resources, f.expires_at, f.revoked_at
+            FROM token_families AS f
+            JOIN refresh_tokens AS t ON t.family_id = f.id
+            WHERE t.token_hash = %s AND f.client_id = %s
+            FOR UPDATE OF f
             """,
-            (uuid4(), family_id, refresh_hash, created_at, refresh_expires_at),
+            (token_hash, client_id),
+        ).fetchone()
+        if family is None:
+            return None
+        family_id, scopes, resources, family_expires_at, revoked_at = family
+        now = datetime.now(timezone.utc)
+        if revoked_at is not None or family_expires_at <= now:
+            return None
+
+        token = connection.execute(
+            """
+            SELECT id, expires_at, consumed_at FROM refresh_tokens
+            WHERE family_id = %s AND token_hash = %s
+            """,
+            (family_id, token_hash),
+        ).fetchone()
+        if token is None:
+            return None
+        token_id, expires_at, consumed_at = token
+        if consumed_at is not None:
+            connection.execute(
+                """
+                UPDATE token_families
+                SET revoked_at = %s, revoke_reason = 'refresh_token_reuse'
+                WHERE id = %s
+                """,
+                (now, family_id),
+            )
+            # Return normally so reuse detection commits the revocation.
+            return None
+        if expires_at <= now:
+            return None
+
+        access_scopes = requested_scopes or scopes
+        if not set(access_scopes).issubset(scopes):
+            raise InvalidRefreshScope
+        access_expires_at = min(
+            now + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS), family_expires_at
         )
         connection.execute(
-            """
-            INSERT INTO access_tokens (token_hash, family_id, scopes, audiences, issued_at, expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            (
-                access_hash, family_id, scopes, audiences, created_at,
-                datetime.fromtimestamp(access_expires_at, timezone.utc),
-            ),
+            "UPDATE refresh_tokens SET consumed_at = %s WHERE id = %s",
+            (now, token_id),
         )
-    return access_token, refresh_token
+        access_token, successor, refresh_expires_at = _insert_token_pair(
+            connection,
+            family_id=family_id,
+            scopes=access_scopes,
+            audiences=resources or [client_id],
+            issued_at=now,
+            family_expires_at=family_expires_at,
+            access_expires_at=access_expires_at,
+            parent_id=token_id,
+        )
+        return {
+            "access_token": access_token,
+            "refresh_token": successor,
+            "refresh_token_expires_at": refresh_expires_at,
+            "token_type": "Bearer",
+            "expires_in": int((access_expires_at - now).total_seconds()),
+            "scope": " ".join(access_scopes),
+        }
 
 
 def get_user_oidc_claims(user_id: str) -> dict[str, object]:

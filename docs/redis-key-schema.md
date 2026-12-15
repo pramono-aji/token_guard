@@ -19,8 +19,19 @@ and its OIDC nonce here. The state cookie is HttpOnly and SameSite=Lax and is
 cleared when the callback is handled.
 
 After Token Guard returns an authorization code, the demo client immediately
-posts it with its PKCE verifier to `/token`. It does not persist the returned
-access or ID token.
+posts it with its PKCE verifier to `/token`.
+
+### Demo client session
+
+`tg:demo:session:<sha256(session_id)>`
+
+Expires at the refresh token deadline returned by Token Guard. The demo stores
+the access and refresh tokens, their expiry times, and the validated subject
+(when available) in an AES-256-GCM encrypted record. The record contains a
+version, IV, authentication tag, and ciphertext. The Redis key is authenticated
+as additional data. The encryption key lives in the demo server configuration.
+The browser gets the random session ID through the `tg_demo_session` cookie,
+which is HttpOnly, SameSite=Lax, and Secure over HTTPS.
 
 ### Pending authorization
 
@@ -131,6 +142,6 @@ value. Logout deletes this key and clears the cookie.
 On approval or denial, write the consent decision to PostgreSQL, then delete
 the pending authorization and browser-flow keys. On success or failure at the
 Google callback, consume the OIDC transaction. Redis TTLs remove abandoned
-flows, unused codes, and expired sessions. Do not persist access tokens,
-refresh tokens, raw authorization codes, raw cookies, or the demo client's
-PKCE verifier in Redis.
+flows, unused codes, and expired sessions. Demo-session access and refresh
+tokens are stored as ciphertext. Raw authorization codes and session cookie
+values are kept out of Redis.
