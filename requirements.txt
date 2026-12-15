@@ -1,0 +1,5 @@
+fastapi==0.168.1
+joserfc==1.8.0
+psycopg[binary]==3.3.10
+redis==8.2.1
+uvicorn==0.57.0

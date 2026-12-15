@@ -1,0 +1,118 @@
+# Redis key contract
+
+Redis stores short-lived authorization-flow state and Token Guard browser
+sessions. PostgreSQL stores user identities and consent audit records.
+
+All IDs and secrets are generated with a cryptographically secure random
+generator. Redis keys containing browser tokens, authorization codes, or OIDC
+state use SHA-256 hashes of those values. Values are JSON encoded. TTLs below
+are initial local-demo policy and can be tuned later.
+
+## Keys
+
+### Pending authorization
+
+`tg:authz:<request_id>`
+
+TTL: 10 minutes.
+
+```json
+{
+  "client_id": "demo-client",
+  "redirect_uri": "http://localhost:5000/callback",
+  "client_state": "opaque-client-state",
+  "code_challenge": "base64url-sha256-challenge",
+  "code_challenge_method": "S256",
+  "requested_scopes": ["orders:read"],
+  "requested_resources": ["https://api.example.test/orders"],
+  "user_id": null,
+  "created_at": "2026-12-15T00:00:00.000Z",
+  "consent_csrf_hash": null
+}
+```
+
+`user_id` is set after Google authentication. Before redirecting to Google,
+Token Guard sets a random, per-flow browser cookie (HttpOnly, Secure in HTTPS,
+SameSite=Lax) and stores a lookup from its hash to the request ID:
+
+`tg:browser-flow:<sha256(flow_cookie)>` -> `<request_id>`
+
+This browser-flow lookup has the same TTL as the pending authorization. It lets
+the callback and consent page find the correct flow without relying on process
+memory. Clear the cookie and delete this key when the flow completes or expires.
+
+When `/consent` is rendered, generate a one-time CSRF token, store only its
+SHA-256 hash in `consent_csrf_hash`, and include the raw token in the form. On
+POST, compare hashes and consume the token before applying the decision.
+
+### Google OIDC transaction
+
+`tg:oidc:<sha256(oidc_state)>`
+
+TTL: 5 minutes. Create an independent OIDC `state` and `nonce`; do not reuse
+the demo client's OAuth `state`.
+
+```json
+{
+  "request_id": "random-authorization-request-id",
+  "nonce": "random-oidc-nonce",
+  "created_at": "2026-12-15T00:00:00.000Z"
+}
+```
+
+If Token Guard uses PKCE for its Google authorization-code exchange, also keep
+the Google-specific verifier in this short-lived record. This is distinct from
+the demo client's verifier, which Token Guard must never receive before
+`/token`. Consume this transaction once when handling `/oidc/callback`.
+
+### Authorization code
+
+`tg:code:<sha256(raw_authorization_code)>`
+
+TTL: 60 seconds. The raw random code is returned only to the registered
+redirect URI; do not log it.
+
+```json
+{
+  "client_id": "demo-client",
+  "redirect_uri": "http://localhost:5000/callback",
+  "user_id": "application-generated-user-uuid",
+  "code_challenge": "base64url-sha256-challenge",
+  "code_challenge_method": "S256",
+  "granted_scopes": ["orders:read"],
+  "granted_resources": ["https://api.example.test/orders"],
+  "issued_at": "2026-12-15T00:00:00.000Z"
+}
+```
+
+At `/token`, check the client, exact redirect URI, PKCE verifier, and expiry,
+then atomically delete the key only if all checks succeed. A Redis Lua script
+or equivalent transaction must perform the check-and-delete so concurrent
+redemptions cannot both succeed. A missing key (including after successful
+deletion) is rejected as an invalid grant.
+
+### Token Guard login session
+
+`tg:session:<sha256(raw_session_cookie)>`
+
+TTL: 8 hours initially.
+
+```json
+{
+  "user_id": "application-generated-user-uuid",
+  "created_at": "2026-12-15T00:00:00.000Z"
+}
+```
+
+Set the raw random session cookie only in the browser, with HttpOnly, Secure in
+HTTPS, SameSite=Lax, and Path attributes. Redis stores its hash, never its raw
+value. Logout deletes this key and clears the cookie.
+
+## Completion and expiry
+
+On approval or denial, write the consent decision to PostgreSQL, then delete
+the pending authorization and browser-flow keys. On success or failure at the
+Google callback, consume the OIDC transaction. Redis TTLs remove abandoned
+flows, unused codes, and expired sessions. Do not persist access tokens,
+refresh tokens, raw authorization codes, raw cookies, or the demo client's
+PKCE verifier in Redis.
