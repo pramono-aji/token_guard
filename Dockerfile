@@ -8,7 +8,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY route.py oidc.py migration.py ./
+COPY route.py oidc.py migration.py orders_api.py ./
 COPY migrations ./migrations
 COPY templates ./templates
 COPY static ./static

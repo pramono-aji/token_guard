@@ -596,6 +596,44 @@ async def exchange_token(request: Request) -> Response:
     )
 
 
+@app.post("/introspect")
+async def introspect_token(request: Request) -> Response:
+    if not oidc.RESOURCE_SERVERS:
+        return oidc.oauth_token_error("server_error", "Introspection is not configured", 503)
+    authorization = request.headers.getlist("authorization")
+    audience = oidc.authenticate_resource_server(authorization[0]) if len(authorization) == 1 else None
+    if audience is None:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "invalid_client"},
+            headers={"WWW-Authenticate": 'Basic realm="introspection"', "Cache-Control": "no-store"},
+        )
+
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/x-www-form-urlencoded":
+        return oidc.oauth_token_error("invalid_request", "Expected application/x-www-form-urlencoded")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > TOKEN_ENDPOINT_MAX_BODY_BYTES:
+            return oidc.oauth_token_error("invalid_request", "Introspection request is too large")
+        body.extend(chunk)
+    try:
+        form = parse_qs(
+            body.decode("utf-8"), keep_blank_values=True, strict_parsing=True, max_num_fields=8
+        )
+    except ValueError:
+        return oidc.oauth_token_error("invalid_request", "Invalid introspection request")
+    tokens = form.get("token", [])
+    if len(tokens) != 1 or not tokens[0] or len(form.get("token_type_hint", [])) > 1:
+        return oidc.oauth_token_error("invalid_request", "Expected one token and at most one token_type_hint")
+
+    try:
+        details = await asyncio.to_thread(oidc.introspect_access_token, tokens[0], audience)
+    except psycopg.Error:
+        return oidc.oauth_token_error("server_error", "Introspection service unavailable", 503)
+    return JSONResponse(content=details, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/.well-known/jwks.json")
 async def json_web_key_set() -> Response:
     try:

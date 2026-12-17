@@ -10,6 +10,8 @@ const tokenUrl = process.env.TOKEN_GUARD_TOKEN_URL ?? "http://localhost:3000/tok
 const jwksUrl = process.env.TOKEN_GUARD_JWKS_URL ?? "http://localhost:3000/.well-known/jwks.json";
 const issuer = process.env.TOKEN_GUARD_ISSUER ?? "http://localhost:3000";
 const scope = process.env.DEMO_CLIENT_SCOPE ?? "openid profile email";
+const ordersAudience = process.env.ORDERS_API_AUDIENCE ?? "";
+const ordersUrl = process.env.ORDERS_API_URL ?? "http://localhost:3001/orders";
 const transactionTtlSeconds = Number(process.env.DEMO_OAUTH_TRANSACTION_TTL_SECONDS ?? "600");
 const stateCookieName = "tg_demo_state";
 const sessionCookieName = "tg_demo_session";
@@ -63,6 +65,48 @@ function matches(left, right) {
   const leftBuffer = Buffer.from(left, "utf8");
   const rightBuffer = Buffer.from(right, "utf8");
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+async function loadOrders(accessToken) {
+  try {
+    const response = await fetch(ordersUrl, {
+      headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) return null;
+    const { orders } = await response.json();
+    if (!Array.isArray(orders) || orders.some((order) =>
+      typeof order?.id !== "string"
+      || typeof order.item !== "string"
+      || typeof order.status !== "string"
+      || !Number.isSafeInteger(order.total_cents)
+      || order.total_cents < 0
+    )) return null;
+    return orders;
+  } catch {
+    return null;
+  }
+}
+
+function renderOrders(orders) {
+  if (orders === undefined) return "";
+  const heading = "<h2>Orders</h2>";
+  if (orders === null) return `${heading}<p>Could not load your orders.</p>`;
+  if (!orders.length) return `${heading}<p>No orders found.</p>`;
+
+  const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+  const rows = orders.map((order) => `
+    <tr>
+      <th scope="row">${escapeHtml(order.id)}</th>
+      <td>${escapeHtml(order.item)}</td>
+      <td>${escapeHtml(order.status)}</td>
+      <td>${currency.format(order.total_cents / 100)}</td>
+    </tr>`).join("");
+  return `${heading}<div class="orders"><table aria-label="Orders">
+    <thead><tr><th scope="col">Order</th><th scope="col">Item</th><th scope="col">Status</th><th scope="col">Total</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
 }
 
 function decodeJwtPart(part) {
@@ -166,6 +210,11 @@ function page(response, status, title, message) {
     .copy .button:focus-visible, .back:focus-visible { outline: 3px solid #8da9ff; outline-offset: 3px; }
     .copy .subtle { margin-top: 15px; color: #8290a4; font-size: 13px; }
     .copy h2 { margin: 22px 0 8px; color: #43536b; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; }
+    .orders { margin-bottom: 18px; overflow-x: auto; }
+    .orders table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+    .orders th, .orders td { padding: 8px; border-bottom: 1px solid #e4eaf2; }
+    .orders th { color: #43536b; }
+    .orders th:last-child, .orders td:last-child { text-align: right; white-space: nowrap; }
     .token-output { max-height: 190px; overflow: auto; margin: 0; padding: 13px; border: 1px solid #e4eaf2; border-radius: 10px; background: #f7f9fc; color: #33445d; font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; }
     .back { display: inline-block; margin-top: 22px; color: #315ce8; font-size: 13px; font-weight: 650; text-decoration: none; }
     .footnote { margin: 18px 4px 0; color: #8793a5; font-size: 12px; text-align: center; }
@@ -251,6 +300,7 @@ async function startAuthorization(response) {
     code_challenge_method: "S256",
     nonce,
   }).toString();
+  if (ordersAudience) authorize.searchParams.append("resource", ordersAudience);
   const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
   response.writeHead(302, {
     Location: authorize.toString(),
@@ -344,6 +394,7 @@ async function completeAuthorization(request, response, url) {
       refreshExpiresAt: refresh_token_expires_at,
       userId: identity?.sub,
     }, refresh_token_expires_at);
+    const orders = ordersAudience ? await loadOrders(access_token) : undefined;
     const maxAge = Math.max(0, refresh_token_expires_at - Math.floor(Date.now() / 1000));
     const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
     const sessionCookie = `${sessionCookieName}=${sessionId}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`;
@@ -351,6 +402,7 @@ async function completeAuthorization(request, response, url) {
       accessToken: access_token,
       idToken: id_token,
       refreshToken: refresh_token,
+      orders,
     }, sessionCookie);
   } catch {
     process.stdout.write("Demo authorization could not establish a session\n");
@@ -408,7 +460,7 @@ const server = createServer((request, response) => {
             `<h2>${label}</h2><pre class="token-output">${escapeHtml(value)}</pre>`
           )).join("");
           const tokenMarkup = `<p>Token Guard returned these values. They are shown once and disappear when you refresh this page.</p>${tokenSections}`;
-          page(response, 200, "Authorization complete", tokenMarkup);
+          page(response, 200, "Authorization complete", renderOrders(tokens.orders) + tokenMarkup);
           return;
         }
         if (result === "approved") {

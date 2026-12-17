@@ -42,6 +42,98 @@ ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900")
 ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
 REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "604800"))
 TOKEN_FAMILY_TTL_SECONDS = int(os.environ.get("TOKEN_FAMILY_TTL_SECONDS", "2592000"))
+def load_resource_servers() -> dict[bytes, tuple[bytes, str]]:
+    """Load caller credentials and their allowed audiences from configuration."""
+    try:
+        entries = json.loads(os.environ.get("RESOURCE_SERVERS_JSON") or "[]")
+    except ValueError:
+        raise RuntimeError("RESOURCE_SERVERS_JSON must contain valid JSON") from None
+    if not isinstance(entries, list):
+        raise RuntimeError("RESOURCE_SERVERS_JSON must contain an array")
+
+    orders_secret = os.environ.get("ORDERS_INTROSPECTION_SECRET", "")
+    orders_audience = os.environ.get("ORDERS_API_AUDIENCE", "")
+    if orders_secret and orders_audience and not any(
+        isinstance(entry, dict) and entry.get("client_id") == "orders-api"
+        for entry in entries
+    ):
+        entries.append({
+            "client_id": "orders-api", "secret": orders_secret, "audience": orders_audience,
+        })
+
+    registry: dict[bytes, tuple[bytes, str]] = {}
+    audiences: set[str] = set()
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise RuntimeError(f"Resource server entry {index} must be an object")
+        client_id, secret, audience = (entry.get(field) for field in ("client_id", "secret", "audience"))
+        if not all(isinstance(value, str) and value.strip() for value in (client_id, secret, audience)):
+            raise RuntimeError(f"Resource server entry {index} requires client_id, secret, and audience")
+        if ":" in client_id or any(char.isspace() for char in client_id + audience):
+            raise RuntimeError(f"Resource server entry {index} has an invalid client ID or audience")
+        try:
+            caller = client_id.encode("utf-8")
+            digest = hashlib.sha256(secret.encode("utf-8")).digest()
+            audience.encode("utf-8")
+        except UnicodeError:
+            raise RuntimeError(f"Resource server entry {index} contains invalid UTF-8") from None
+        if caller in registry or audience in audiences:
+            raise RuntimeError("Resource server client IDs and audiences must be unique")
+        registry[caller] = digest, audience
+        audiences.add(audience)
+    return registry
+
+
+RESOURCE_SERVERS = load_resource_servers()
+
+
+def authenticate_resource_server(authorization: str) -> str | None:
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "basic":
+        return None
+    try:
+        credentials = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return None
+    caller, separator, secret = credentials.partition(b":")
+    registration = RESOURCE_SERVERS.get(caller)
+    if not separator or registration is None:
+        return None
+    expected_digest, audience = registration
+    if hmac.compare_digest(hashlib.sha256(secret).digest(), expected_digest):
+        return audience
+    return None
+
+
+def introspect_access_token(token: str, audience: str) -> dict[str, object]:
+    token_hash = hashlib.sha256(token.encode("utf-8")).digest()
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        row = connection.execute(
+            """
+            SELECT f.user_id, f.client_id, a.scopes, a.audiences, a.expires_at
+            FROM access_tokens AS a
+            JOIN token_families AS f ON f.id = a.family_id
+            WHERE a.token_hash = %s
+              AND %s = ANY(a.audiences)
+              AND a.issued_at <= statement_timestamp()
+              AND a.expires_at > statement_timestamp()
+              AND f.expires_at > statement_timestamp()
+              AND f.revoked_at IS NULL
+            """,
+            (token_hash, audience),
+        ).fetchone()
+    if row is None:
+        return {"active": False}
+    user_id, client_id, scopes, audiences, expires_at = row
+    return {
+        "active": True,
+        "sub": str(user_id),
+        "client_id": client_id,
+        "scope": " ".join(scopes),
+        "aud": audiences,
+        "exp": int(expires_at.timestamp()),
+        "token_type": "Bearer",
+    }
 
 
 async def get_session_user_id(request: Request, redis: Redis) -> str | None:

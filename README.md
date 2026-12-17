@@ -24,3 +24,28 @@ Replace the previous refresh token and serialize refresh requests for each
 session. Reusing a consumed refresh token revokes its family and returns
 `invalid_grant`. An optional `scope` can narrow the new access token to a subset
 of the original grant.
+
+### Protected Orders API
+
+The separate `orders-api` service serves `GET /orders` on the Compose network.
+It calls Token Guard's `POST /introspect` for each Bearer token and requires
+`orders:read` before serving mock orders. The demo requests `ORDERS_API_AUDIENCE`
+as its OAuth resource and shows the orders after sign-in.
+
+Each resource server sends its HTTP Basic credentials and a form-encoded
+`token` field to `/introspect`. Token Guard checks the caller's registered
+audience, the token and family expiry, and family revocation. Each API then
+checks the scope required by its own endpoint.
+
+The Orders service uses `ORDERS_INTROSPECTION_SECRET` and `ORDERS_API_AUDIENCE`.
+To register another API, set `RESOURCE_SERVERS_JSON` in `.env` and recreate
+the Token Guard container. Each entry needs a unique client ID, its own
+random secret, and a unique audience.
+
+```dotenv
+RESOURCE_SERVERS_JSON='[{"client_id":"billing-api","secret":"replace-with-a-random-secret","audience":"https://billing-api.example.test"}]'
+```
+
+Pass the matching credentials to the new API. Add its audience to
+`OAUTH_ALLOWED_RESOURCES` and allow the appropriate scopes so OAuth clients
+can request them. Use HTTPS for introspection outside the local Compose network.
