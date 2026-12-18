@@ -25,6 +25,14 @@ session. Reusing a consumed refresh token revokes its family and returns
 `invalid_grant`. An optional `scope` can narrow the new access token to a subset
 of the original grant.
 
+### Sign out
+
+The demo submits one browser POST to Token Guard's `/logout`. Token Guard
+revokes the token family, clears its browser session, and redirects to
+`/logout/callback` on the registered demo origin. The demo verifies the signed
+result and clears its own session. The browser flow uses the same-site origins
+in local Compose. Google shows its account chooser at the next sign-in.
+
 ### Protected Orders API
 
 The separate `orders-api` service serves `GET /orders` on the Compose network.

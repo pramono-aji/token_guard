@@ -136,6 +136,23 @@ def introspect_access_token(token: str, audience: str) -> dict[str, object]:
     }
 
 
+def revoke_logout_family(refresh_hash: bytes, client_id: str, user_id: str | None) -> bool:
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        row = connection.execute(
+            """
+            UPDATE token_families AS f
+            SET revoked_at = COALESCE(f.revoked_at, statement_timestamp()),
+                revoke_reason = COALESCE(f.revoke_reason, 'logout')
+            FROM refresh_tokens AS t
+            WHERE t.family_id = f.id AND t.token_hash = %s AND f.client_id = %s
+              AND (%s::uuid IS NULL OR f.user_id = %s::uuid)
+            RETURNING f.id
+            """,
+            (refresh_hash, client_id, user_id, user_id),
+        ).fetchone()
+    return row is not None
+
+
 async def get_session_user_id(request: Request, redis: Redis) -> str | None:
     session_cookie = request.cookies.get(TOKEN_GUARD_SESSION_COOKIE)
     if not session_cookie:

@@ -11,7 +11,7 @@ import secrets
 import time
 from pathlib import Path
 from typing import AsyncIterator
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -653,22 +653,58 @@ async def json_web_key_set() -> Response:
 @app.post("/logout")
 async def logout(request: Request) -> Response:
     session_cookie = request.cookies.get(oidc.TOKEN_GUARD_SESSION_COOKIE)
-    response = JSONResponse(
-        status_code=200,
-        content={"status": "signed_out"},
-        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
-    )
+    headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+    response: Response = JSONResponse({"status": "signed_out"}, headers=headers)
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    try:
+        if content_type == "application/x-www-form-urlencoded":
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 1024:
+                    return oidc.oauth_token_error("invalid_request", "Logout request is too large")
+                body.extend(chunk)
+            form = parse_qs(body.decode("utf-8"), strict_parsing=True, max_num_fields=1)
+            values = form.get("logout_request", [])
+            if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", values[0]):
+                return oidc.oauth_token_error("invalid_request", "Invalid logout request")
 
-    if session_cookie:
-        session_key = hashlib.sha256(session_cookie.encode("utf-8")).hexdigest()
-        try:
-            await redis.delete(f"tg:session:{session_key}")
-        except RedisError:
-            response = JSONResponse(
-                status_code=503,
-                content={"error": "Logout service is unavailable"},
-                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            registered_uri = urlsplit(OAUTH_REDIRECT_URI)
+            origin = f"{registered_uri.scheme}://{registered_uri.netloc}"
+            if request.headers.get("origin") != origin:
+                return oidc.oauth_token_error("invalid_request", "Invalid logout origin")
+
+            ticket_hash = hashlib.sha256(values[0].encode("ascii")).hexdigest()
+            saved = await redis.getdel(f"tg:demo:logout:request:{ticket_hash}")
+            if not saved:
+                return oidc.oauth_token_error("invalid_request", "Logout request expired or already used")
+            pending = json.loads(saved)
+            if pending["client_id"] != OAUTH_CLIENT_ID:
+                return oidc.oauth_token_error("invalid_request", "Invalid logout client")
+            session_user = await oidc.get_session_user_id(request, redis)
+            if not await asyncio.to_thread(
+                oidc.revoke_logout_family,
+                bytes.fromhex(pending["refresh_hash"]),
+                OAUTH_CLIENT_ID,
+                session_user,
+            ):
+                return oidc.oauth_token_error("invalid_request", "Logout does not match the session")
+            now = int(time.time())
+            result = oidc.issue_jwt({
+                "iss": oidc.TOKEN_GUARD_ISSUER,
+                "aud": OAUTH_CLIENT_ID,
+                "iat": now,
+                "exp": now + 60,
+                "state": pending["state"],
+            }, "tg-logout+jwt")
+            response = oidc.consent_redirect(
+                f"{origin}/logout/callback", {"result": result, "state": pending["state"]}
             )
+
+        if session_cookie:
+            session_key = hashlib.sha256(session_cookie.encode("utf-8")).hexdigest()
+            await redis.delete(f"tg:session:{session_key}")
+    except (RedisError, psycopg.Error, KeyError, TypeError, ValueError):
+        return JSONResponse({"error": "Logout service is unavailable"}, status_code=503, headers=headers)
 
     response.delete_cookie(
         key=oidc.TOKEN_GUARD_SESSION_COOKIE,
@@ -730,6 +766,7 @@ async def start_google_login(request: Request) -> Response:
             "redirect_uri": oidc.GOOGLE_REDIRECT_URI,
             "response_type": "code",
             "scope": oidc.GOOGLE_OIDC_SCOPE,
+            "prompt": "select_account",
             "state": state,
             "nonce": nonce,
             "code_challenge": code_challenge,

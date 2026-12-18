@@ -1,4 +1,4 @@
-import { createCipheriv, createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySignature } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySignature } from "node:crypto";
 import { createServer } from "node:http";
 import { createClient } from "redis";
 
@@ -6,6 +6,9 @@ const port = Number(process.env.PORT ?? "5000");
 const clientId = process.env.DEMO_CLIENT_ID ?? "demo-client";
 const redirectUri = process.env.DEMO_CLIENT_REDIRECT_URI ?? "http://localhost:5000/callback";
 const authorizeUrl = process.env.TOKEN_GUARD_AUTHORIZE_URL ?? "http://localhost:3000/authorize";
+const logoutUrl = new URL("/logout", authorizeUrl);
+const demoOrigin = new URL(redirectUri).origin;
+const logoutTtlSeconds = 120;
 const tokenUrl = process.env.TOKEN_GUARD_TOKEN_URL ?? "http://localhost:3000/token";
 const jwksUrl = process.env.TOKEN_GUARD_JWKS_URL ?? "http://localhost:3000/.well-known/jwks.json";
 const issuer = process.env.TOKEN_GUARD_ISSUER ?? "http://localhost:3000";
@@ -15,6 +18,7 @@ const ordersUrl = process.env.ORDERS_API_URL ?? "http://localhost:3001/orders";
 const transactionTtlSeconds = Number(process.env.DEMO_OAUTH_TRANSACTION_TTL_SECONDS ?? "600");
 const stateCookieName = "tg_demo_state";
 const sessionCookieName = "tg_demo_session";
+const signOutLink = '<a class="button" href="/logout/start">Sign out</a>';
 const sessionKeyB64 = process.env.DEMO_SESSION_ENCRYPTION_KEY_B64 ?? "";
 const sessionEncryptionKey = Buffer.from(sessionKeyB64, "base64");
 if (sessionEncryptionKey.length !== 32 || sessionEncryptionKey.toString("base64") !== sessionKeyB64) {
@@ -116,16 +120,18 @@ function decodeJwtPart(part) {
   return value;
 }
 
-async function validateIdToken(encodedToken, expectedNonce) {
+async function verifyTokenGuardJwt(encodedToken, expectedType) {
   if (typeof encodedToken !== "string" || encodedToken.length > 16_384) {
-    throw new Error("Invalid ID token");
+    throw new Error("Invalid Token Guard JWT");
   }
   const parts = encodedToken.split(".");
-  if (parts.length !== 3 || parts.some((part) => !part)) throw new Error("Malformed ID token");
+  if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) {
+    throw new Error("Malformed JWT");
+  }
   const header = decodeJwtPart(parts[0]);
   const claims = decodeJwtPart(parts[1]);
-  if (header.alg !== "RS256" || header.typ !== "JWT" || typeof header.kid !== "string" || header.crit) {
-    throw new Error("Unsupported ID token header");
+  if (header.alg !== "RS256" || header.typ !== expectedType || typeof header.kid !== "string" || header.crit) {
+    throw new Error("Unsupported JWT header");
   }
 
   const jwksResponse = await fetch(jwksUrl, {
@@ -143,7 +149,7 @@ async function validateIdToken(encodedToken, expectedNonce) {
       && typeof candidate.n === "string"
       && typeof candidate.e === "string")
     : undefined;
-  if (!key) throw new Error("ID token signing key was not found");
+  if (!key) throw new Error("JWT signing key was not found");
 
   const signatureValid = verifySignature(
     "RSA-SHA256",
@@ -151,7 +157,7 @@ async function validateIdToken(encodedToken, expectedNonce) {
     createPublicKey({ key, format: "jwk" }),
     Buffer.from(parts[2], "base64url"),
   );
-  if (!signatureValid) throw new Error("Invalid ID token signature");
+  if (!signatureValid) throw new Error("Invalid JWT signature");
 
   const now = Math.floor(Date.now() / 1000);
   const audiences = typeof claims.aud === "string"
@@ -159,11 +165,16 @@ async function validateIdToken(encodedToken, expectedNonce) {
     : Array.isArray(claims.aud) && claims.aud.every((value) => typeof value === "string")
       ? claims.aud
       : [];
-  if (claims.iss !== issuer || !audiences.includes(clientId)) throw new Error("Invalid ID token issuer or audience");
+  if (claims.iss !== issuer || !audiences.includes(clientId)) throw new Error("Invalid JWT issuer or audience");
   if (audiences.length > 1 && claims.azp !== clientId) throw new Error("Invalid authorized party");
   if (claims.azp !== undefined && claims.azp !== clientId) throw new Error("Invalid authorized party");
-  if (!Number.isFinite(claims.exp) || claims.exp <= now) throw new Error("Expired ID token");
-  if (!Number.isFinite(claims.iat) || claims.iat > now + 60) throw new Error("Invalid ID token issue time");
+  if (!Number.isFinite(claims.exp) || claims.exp <= now) throw new Error("Expired JWT");
+  if (!Number.isFinite(claims.iat) || claims.iat > now + 60) throw new Error("Invalid JWT issue time");
+  return claims;
+}
+
+async function validateIdToken(encodedToken, expectedNonce) {
+  const claims = await verifyTokenGuardJwt(encodedToken, "JWT");
   if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Missing ID token subject");
   if (typeof expectedNonce !== "string" || !expectedNonce || !matches(claims.nonce ?? "", expectedNonce)) {
     throw new Error("ID token nonce did not match");
@@ -182,6 +193,98 @@ function cookieValue(request, name) {
     }
   }
   return undefined;
+}
+
+function demoSessionKey(request) {
+  const sessionId = cookieValue(request, sessionCookieName);
+  return /^[A-Za-z0-9_-]{43}$/.test(sessionId ?? "") ? `tg:demo:session:${hash(sessionId)}` : null;
+}
+
+async function loadDemoSession(sessionKey) {
+  const sessionJson = sessionKey && await redis.get(sessionKey);
+  if (!sessionJson) return null;
+
+  const record = JSON.parse(sessionJson);
+  const decipher = createDecipheriv("aes-256-gcm", sessionEncryptionKey, Buffer.from(record.iv, "base64url"));
+  decipher.setAAD(Buffer.from(sessionKey, "utf8"));
+  decipher.setAuthTag(Buffer.from(record.tag, "base64url"));
+  return JSON.parse(Buffer.concat([
+    decipher.update(Buffer.from(record.ciphertext, "base64url")), decipher.final(),
+  ]).toString("utf8"));
+}
+
+function renderGreeting(session) {
+  const name = typeof session?.displayName === "string" ? session.displayName.trim() : "";
+  return `<p class="greeting">Hi, ${escapeHtml(name || "there")}</p>`;
+}
+
+async function startLogout(request, response) {
+  if (request.headers["sec-fetch-site"] !== "same-origin") {
+    page(response, 403, "Sign-out unavailable", "Start sign-out from the demo page.");
+    return;
+  }
+  const sessionKey = demoSessionKey(request);
+  const session = await loadDemoSession(sessionKey);
+  if (!session) {
+    page(response, 400, "Session expired", "Return to the demo to sign in again.");
+    return;
+  }
+
+  const ticket = randomBytes(32).toString("base64url");
+  const state = randomBytes(32).toString("base64url");
+  await redis.multi()
+    .set(`tg:demo:logout:request:${hash(ticket)}`, JSON.stringify({
+      client_id: clientId, refresh_hash: hash(session.refreshToken), state,
+    }), { EX: logoutTtlSeconds })
+    .set(`tg:demo:logout:state:${hash(state)}`, sessionKey, { EX: logoutTtlSeconds })
+    .exec();
+
+  const nonce = randomBytes(18).toString("base64");
+  response.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "strict-origin",
+    "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; form-action ${logoutUrl.origin} ${demoOrigin}; base-uri 'none'; frame-ancestors 'none'`,
+  });
+  response.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Signing out</title>
+    <form id="logout" method="post" action="${escapeHtml(logoutUrl.href)}">
+      <input type="hidden" name="logout_request" value="${ticket}">
+      <button type="submit">Continue signing out</button>
+    </form>
+    <script nonce="${nonce}">document.getElementById("logout").submit();</script></html>`);
+}
+
+async function completeLogout(request, response, url) {
+  try {
+    const results = url.searchParams.getAll("result");
+    const states = url.searchParams.getAll("state");
+    const sessionKey = demoSessionKey(request);
+    if (results.length !== 1 || states.length !== 1 || !sessionKey
+        || !/^[A-Za-z0-9_-]{43}$/.test(states[0])) {
+      throw new Error("Invalid logout callback");
+    }
+    const claims = await verifyTokenGuardJwt(results[0], "tg-logout+jwt");
+    const stateKey = `tg:demo:logout:state:${hash(states[0])}`;
+    if (claims.state !== states[0] || await redis.get(stateKey) !== sessionKey) {
+      throw new Error("Logout does not match the demo session");
+    }
+    await redis.multi().del(stateKey).del(sessionKey).exec();
+  } catch {
+    page(response, 400, "Sign-out could not be confirmed", "Return to the demo and try signing out again.");
+    return;
+  }
+
+  const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
+  response.writeHead(303, {
+    Location: "/signed-out",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "Set-Cookie": [
+      `${sessionCookieName}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secure}`,
+      `tg_demo_result=; Path=/result; Max-Age=0; HttpOnly; SameSite=Lax${secure}`,
+    ],
+  });
+  response.end();
 }
 
 function page(response, status, title, message) {
@@ -205,6 +308,7 @@ function page(response, status, title, message) {
     h1 { margin: 0; color: #172438; font-size: clamp(28px, 5vw, 38px); line-height: 1.12; letter-spacing: -.04em; }
     .copy { margin-top: 18px; color: #617086; font-size: 15px; line-height: 1.7; }
     .copy p { margin: 0 0 16px; }
+    .copy .greeting { color: #23344a; font-size: 18px; font-weight: 650; overflow-wrap: anywhere; }
     .copy .button { display: inline-flex; align-items: center; gap: 12px; margin: 7px 0 4px; padding: 13px 18px; border-radius: 12px; color: #fff; background: #315ce8; box-shadow: 0 8px 18px #315ce833; font-size: 14px; font-weight: 700; text-decoration: none; transition: background .15s ease, transform .15s ease; }
     .copy .button:hover { transform: translateY(-1px); background: #244bc9; }
     .copy .button:focus-visible, .back:focus-visible { outline: 3px solid #8da9ff; outline-offset: 3px; }
@@ -393,6 +497,7 @@ async function completeAuthorization(request, response, url) {
       accessExpiresAt: exchangeStartedAt + expires_in,
       refreshExpiresAt: refresh_token_expires_at,
       userId: identity?.sub,
+      displayName: typeof identity?.name === "string" ? identity.name : undefined,
     }, refresh_token_expires_at);
     const orders = ordersAudience ? await loadOrders(access_token) : undefined;
     const maxAge = Math.max(0, refresh_token_expires_at - Math.floor(Date.now() / 1000));
@@ -421,6 +526,11 @@ const server = createServer((request, response) => {
         return;
       }
       if (url.pathname === "/") {
+        const session = await loadDemoSession(demoSessionKey(request));
+        if (session) {
+          page(response, 200, "Token Guard demo client", renderGreeting(session) + signOutLink);
+          return;
+        }
         page(
           response,
           200,
@@ -435,6 +545,18 @@ const server = createServer((request, response) => {
       }
       if (url.pathname === "/callback") {
         await completeAuthorization(request, response, url);
+        return;
+      }
+      if (url.pathname === "/logout/start") {
+        await startLogout(request, response);
+        return;
+      }
+      if (url.pathname === "/logout/callback") {
+        await completeLogout(request, response, url);
+        return;
+      }
+      if (url.pathname === "/signed-out") {
+        page(response, 200, "Signed out", '<a class="button" href="/login">Sign in again</a>');
         return;
       }
       if (url.pathname === "/result") {
@@ -460,7 +582,8 @@ const server = createServer((request, response) => {
             `<h2>${label}</h2><pre class="token-output">${escapeHtml(value)}</pre>`
           )).join("");
           const tokenMarkup = `<p>Token Guard returned these values. They are shown once and disappear when you refresh this page.</p>${tokenSections}`;
-          page(response, 200, "Authorization complete", renderOrders(tokens.orders) + tokenMarkup);
+          const session = await loadDemoSession(demoSessionKey(request));
+          page(response, 200, "Authorization complete", renderGreeting(session) + renderOrders(tokens.orders) + signOutLink + tokenMarkup);
           return;
         }
         if (result === "approved") {
