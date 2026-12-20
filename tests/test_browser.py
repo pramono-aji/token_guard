@@ -6,7 +6,7 @@ from joserfc.jwk import ECKey
 from playwright.sync_api import expect, sync_playwright
 from redis import Redis
 
-from test_integration import db, introspect, read_demo_record
+from test_integration import db, digest, introspect, read_demo_record, refresh, sign_token_proof
 
 
 DEMO = "http://demo-client.integration.test:5000"
@@ -18,7 +18,7 @@ def session_key(prefix, cookie):
     return f"{prefix}:{digest}"
 
 
-def test_browser_dpop_sign_in_refresh_orders_and_single_click_sign_out(db):
+def test_browser_dpop_sign_in_refresh_recovery_and_single_click_sign_out(db):
     with sync_playwright() as playwright, Redis.from_url(os.environ["REDIS_URL"]) as redis:
         browser = playwright.chromium.launch()
         context = browser.new_context()
@@ -107,6 +107,54 @@ def test_browser_dpop_sign_in_refresh_orders_and_single_click_sign_out(db):
             (access_hash,),
         ).fetchone() == (family,)
 
+        # Exercise the real reuse check with the test session's bound key and a fresh proof.
+        proof = sign_token_proof(ECKey.import_key(pending_jwk))
+        assert refresh(previous_session["refreshToken"], 400, proof=proof)["error"] == "invalid_grant"
+        assert db.execute(
+            "SELECT revoke_reason FROM token_families WHERE id = %s", (family,),
+        ).fetchone() == ("refresh_token_reuse",)
+        assert introspect(rotated["accessToken"]) == {"active": False}
+
+        with page.expect_response(
+            lambda response: response.url == DEMO + "/refresh" and response.request.method == "POST",
+        ) as failed_refresh:
+            page.get_by_role("button", name="Refresh access token", exact=True).click()
+        assert failed_refresh.value.status == 401
+        expect(page.get_by_role("heading", name="Refresh failed")).to_be_visible()
+        assert not any(cookie["name"] == "tg_demo_session" for cookie in context.cookies(DEMO))
+        assert not redis.exists(demo_key)
+        assert redis.exists(guard_key)
+
+        authorization.clear()
+        page.get_by_role("link", name="Sign in again", exact=True).click()
+        expect(page.get_by_role("heading", name="Review access")).to_be_visible()
+        recovery_thumbprint, = authorization["dpop_jkt"]
+        assert recovery_thumbprint != thumbprint
+        page.get_by_role("button", name="Approve access").click()
+        expect(page).to_have_url(DEMO + "/result")
+        expect(page.get_by_text("Hi, Integration User", exact=True)).to_be_visible()
+        expect(page.get_by_role("table", name="Orders")).to_contain_text("ORD-1001")
+
+        new_cookie = next(cookie for cookie in context.cookies(DEMO) if cookie["name"] == "tg_demo_session")
+        recovered_key = session_key("tg:demo:session", new_cookie["value"])
+        assert new_cookie["httpOnly"]
+        assert recovered_key != demo_key
+        assert not redis.exists(demo_key)
+        recovered = read_demo_record(redis, recovered_key)
+        assert ECKey.import_key(recovered["dpopPrivateJwk"]).thumbprint() == recovery_thumbprint
+        details = introspect(recovered["accessToken"])
+        assert details["active"] is True
+        assert details["cnf"] == {"jkt": recovery_thumbprint}
+        recovered_family, stored_thumbprint, revoked_at = db.execute(
+            """SELECT f.id, f.dpop_jkt, f.revoked_at
+               FROM access_tokens AS a JOIN token_families AS f ON f.id = a.family_id
+               WHERE a.token_hash = %s""",
+            (digest(recovered["accessToken"]).digest(),),
+        ).fetchone()
+        assert recovered_family != family
+        assert stored_thumbprint == recovery_thumbprint
+        assert revoked_at is None
+
         flow.clear()
         page.get_by_role("link", name="Sign out", exact=True).click()
         expect(page).to_have_url(DEMO + "/signed-out")
@@ -116,11 +164,11 @@ def test_browser_dpop_sign_in_refresh_orders_and_single_click_sign_out(db):
         ]
         assert ("GET", urlsplit(DEMO).netloc, "/logout/callback") in flow
         assert not {"tg_session", "tg_demo_session"} & {cookie["name"] for cookie in context.cookies()}
-        assert redis.exists(guard_key, demo_key) == 0
+        assert redis.exists(guard_key, demo_key, recovered_key) == 0
         assert db.execute(
-            "SELECT revoke_reason FROM token_families WHERE id = %s", (family,),
+            "SELECT revoke_reason FROM token_families WHERE id = %s", (recovered_family,),
         ).fetchone() == ("logout",)
-        assert introspect(rotated["accessToken"]) == {"active": False}
+        assert introspect(recovered["accessToken"]) == {"active": False}
         assert page.goto(DEMO + "/orders").status == 401
         expect(page.get_by_role("heading", name="Session expired")).to_be_visible()
         browser.close()
