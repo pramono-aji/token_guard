@@ -97,7 +97,9 @@ def introspect_access_token(token: str, resource_server: ResourceServer) -> dict
             SELECT f.user_id, f.client_id, a.scopes, a.audiences, a.expires_at, f.dpop_jkt
             FROM access_tokens AS a
             JOIN token_families AS f ON f.id = a.family_id
+            JOIN oauth_clients AS c ON c.client_id = f.client_id
             WHERE a.token_hash = %s
+              AND c.enabled
               AND %s = ANY(a.audiences)
               AND a.issued_at <= statement_timestamp()
               AND a.expires_at > statement_timestamp()

@@ -13,6 +13,9 @@ The client must be enabled and its requested scopes and resources must be
 registered. Token Guard checks registration again before consent redirects,
 code exchange, refresh, and browser logout. Invalid redirect URIs receive a
 local error response; Token Guard never redirects to them.
+Introspection also reports existing access tokens as inactive while their
+issuing client is disabled. Re-enabling the client restores any tokens that
+have not expired or been revoked.
 
 After starting the stack, explicitly register the demo once with
 `docker compose --profile setup run --build --rm oauth-client-setup`. This command

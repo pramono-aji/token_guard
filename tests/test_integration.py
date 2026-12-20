@@ -167,7 +167,8 @@ def proof_key():
     return ECKey.generate_key("P-256")
 
 
-def seed_grant(db, key, audience=ORDERS_AUDIENCE, scope="orders:read"):
+def seed_grant(db, key, audience=ORDERS_AUDIENCE, scope="orders:read",
+               client_id="integration-demo"):
     user_id, family_id, refresh_id = uuid4(), uuid4(), uuid4()
     issued = datetime.now(timezone.utc) - timedelta(seconds=1)
     expires = issued + timedelta(minutes=15)
@@ -178,8 +179,8 @@ def seed_grant(db, key, audience=ORDERS_AUDIENCE, scope="orders:read"):
         db.execute(
             """INSERT INTO token_families
                (id, user_id, client_id, scopes, resources, created_at, expires_at, dpop_jkt)
-               VALUES (%s, %s, 'integration-demo', %s, %s, %s, %s, %s)""",
-            (family_id, user_id, [scope], [audience], issued, expires, key.thumbprint()),
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+            (family_id, user_id, client_id, [scope], [audience], issued, expires, key.thumbprint()),
         )
         db.execute(
             """INSERT INTO access_tokens (token_hash, family_id, scopes, audiences, issued_at, expires_at)
@@ -244,6 +245,24 @@ def test_resource_servers_are_isolated_by_audience(db, proof_key):
     call(ORDERS + "/orders", 401, headers={
         "Authorization": f"DPoP {billing}", "DPoP": sign_orders_proof(proof_key, billing),
     })
+
+
+def test_disabled_oauth_client_has_inactive_tokens_without_affecting_other_clients(db, proof_key):
+    _, _, demo_token, demo_refresh = seed_grant(db, proof_key)
+    _, _, second_token, _ = seed_grant(
+        db, proof_key, BILLING_AUDIENCE, "billing:read", "integration-second"
+    )
+    assert introspect(demo_token)["active"] is True
+    assert introspect(second_token, "billing-api", "integration-billing-only")["active"] is True
+    nonce = token_nonce(proof_key)
+    try:
+        db.execute("UPDATE oauth_clients SET enabled = FALSE WHERE client_id = 'integration-demo'")
+        assert introspect(demo_token) == {"active": False}
+        assert introspect(second_token, "billing-api", "integration-billing-only")["active"] is True
+        assert refresh(demo_refresh, 401, proof=sign_token_proof(proof_key, nonce=nonce))["error"] == "invalid_client"
+    finally:
+        db.execute("UPDATE oauth_clients SET enabled = TRUE WHERE client_id = 'integration-demo'")
+    assert introspect(demo_token)["active"] is True
 
 
 def test_resource_server_registry_changes_take_effect_without_restart(db, proof_key):
