@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from collections import Counter
 from dataclasses import replace
 import hashlib
 import json
@@ -23,11 +24,12 @@ from dpop import (
 )
 from test_integration import (
     DEMO, ORDERS, TG, browser, call, consent_form, db, digest, introspect, refresh,
-    seed_grant, submit_consent,
+    parallel_refresh_responses, seed_grant, submit_consent,
 )
 
 
 TOKEN_URL = "https://guard.example.test/token"
+INTEGRATION_TOKEN_URL = "http://token-guard:3000/token"
 ORDERS_URL = "https://orders.example.test/orders"
 
 
@@ -49,6 +51,10 @@ def sign_proof(key, *, claims=None, headers=None, signer=None):
         },
         signer or key,
     )
+
+
+def sign_token_proof(key):
+    return sign_proof(key, claims={"htu": INTEGRATION_TOKEN_URL})
 
 
 def test_dpop_proof_validates_request_and_computes_thumbprint(proof_key):
@@ -183,14 +189,12 @@ def authorization_code_form(browser, *, thumbprint=None):
 
 def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
     form = authorization_code_form(browser, thumbprint=proof_key.thumbprint())
-    token_url = "http://token-guard:3000/token"
-    proof_claims = {"htu": token_url}
 
     _, body = call(TG + "/token", 400, form)
     assert json.loads(body)["error"] == "invalid_grant"
 
     wrong_key = ECKey.generate_key("P-256")
-    wrong_proof = sign_proof(wrong_key, claims=proof_claims)
+    wrong_proof = sign_token_proof(wrong_key)
     _, body = call(TG + "/token", 400, form, {"DPoP": wrong_proof})
     assert json.loads(body)["error"] == "invalid_grant"
 
@@ -198,14 +202,14 @@ def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
     _, body = call(TG + "/token", 400, form, {"DPoP": wrong_uri})
     assert json.loads(body)["error"] == "invalid_dpop_proof"
 
-    first_proof = sign_proof(proof_key, claims=proof_claims)
+    first_proof = sign_token_proof(proof_key)
     wrong_verifier = {**form, "code_verifier": secrets.token_urlsafe(32)}
     _, body = call(TG + "/token", 400, wrong_verifier, {"DPoP": first_proof})
     assert json.loads(body)["error"] == "invalid_grant"
     _, body = call(TG + "/token", 400, form, {"DPoP": first_proof})
     assert json.loads(body)["error"] == "invalid_dpop_proof"
 
-    fresh_proof = sign_proof(proof_key, claims=proof_claims)
+    fresh_proof = sign_token_proof(proof_key)
     _, body = call(TG + "/token", 200, form, {"DPoP": fresh_proof})
     tokens = json.loads(body)
     assert tokens["token_type"] == "DPoP"
@@ -218,16 +222,69 @@ def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
         (digest(tokens["access_token"]).digest(), digest(tokens["refresh_token"]).digest()),
     ).fetchone() == (proof_key.thumbprint(),)
 
-    unused_proof = sign_proof(proof_key, claims=proof_claims)
+    unused_proof = sign_token_proof(proof_key)
     _, body = call(TG + "/token", 400, form, {"DPoP": unused_proof})
     assert json.loads(body)["error"] == "invalid_grant"
     assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_grant"
+    assert refresh(tokens["refresh_token"], 400, proof=fresh_proof)["error"] == "invalid_dpop_proof"
     assert introspect(tokens["access_token"]) == {"active": False}
     call(ORDERS + "/orders", 401, headers={"Authorization": f"Bearer {tokens['access_token']}"})
 
 
 def test_valid_proof_binds_tokens_even_when_code_has_no_dpop_jkt(browser, proof_key):
     form = authorization_code_form(browser)
-    proof = sign_proof(proof_key, claims={"htu": "http://token-guard:3000/token"})
+    proof = sign_token_proof(proof_key)
     _, body = call(TG + "/token", 200, form, {"DPoP": proof})
     assert json.loads(body)["token_type"] == "DPoP"
+
+
+def issue_bound_refresh_token(browser, key):
+    form = authorization_code_form(browser, thumbprint=key.thumbprint())
+    _, body = call(TG + "/token", 200, form, {"DPoP": sign_token_proof(key)})
+    return json.loads(body)["refresh_token"]
+
+
+def test_dpop_refresh_requires_fresh_proof_from_bound_key(browser, proof_key):
+    original = issue_bound_refresh_token(browser, proof_key)
+    wrong_key = ECKey.generate_key("P-256")
+    assert refresh(original, 400)["error"] == "invalid_grant"
+    assert refresh(original, 400, proof=sign_token_proof(wrong_key))["error"] == "invalid_grant"
+
+    proof = sign_token_proof(proof_key)
+    rotated = refresh(original, 200, proof=proof)
+    assert rotated["token_type"] == "DPoP"
+    successor = rotated["refresh_token"]
+    assert successor != original
+    assert refresh(successor, 400, proof=proof)["error"] == "invalid_dpop_proof"
+
+    # A proof from another key must not trigger reuse revocation of the family.
+    assert refresh(original, 400, proof=sign_token_proof(wrong_key))["error"] == "invalid_grant"
+    second_rotation = refresh(successor, 200, proof=sign_token_proof(proof_key))
+    assert second_rotation["token_type"] == "DPoP"
+    assert second_rotation["refresh_token"] != successor
+
+
+def test_concurrent_dpop_refresh_allows_only_one_success(browser, db, proof_key):
+    original = issue_bound_refresh_token(browser, proof_key)
+    request_count = 100
+    proofs = [sign_token_proof(proof_key) for _ in range(request_count)]
+    responses = parallel_refresh_responses(original, proofs)
+
+    outcomes = Counter((status, body.get("error")) for status, body in responses)
+    assert outcomes == {(200, None): 1, (400, "invalid_grant"): 99}
+    winner, = (body for status, body in responses if status == 200)
+    assert winner["token_type"] == "DPoP"
+    assert db.execute(
+        """SELECT f.dpop_jkt, f.revoke_reason, parent.consumed_at IS NOT NULL
+           FROM refresh_tokens AS child
+           JOIN token_families AS f ON f.id = child.family_id
+           JOIN refresh_tokens AS parent ON parent.id = child.parent_id
+           JOIN access_tokens AS a ON a.family_id = f.id
+           WHERE child.token_hash = %s AND parent.token_hash = %s AND a.token_hash = %s""",
+        (
+            digest(winner["refresh_token"]).digest(),
+            digest(original).digest(),
+            digest(winner["access_token"]).digest(),
+        ),
+    ).fetchone() == (proof_key.thumbprint(), "refresh_token_reuse", True)
+    assert refresh(winner["refresh_token"], 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"

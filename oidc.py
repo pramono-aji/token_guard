@@ -19,6 +19,8 @@ from joserfc.jwk import KeySet, RSAKey
 import psycopg
 from redis.asyncio import Redis
 
+import dpop
+
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 if not DATABASE_URL:
@@ -192,6 +194,16 @@ def oauth_token_error(error: str, description: str, status_code: int = 400) -> J
     )
 
 
+async def token_proof_thumbprint(
+    redis: Redis, proof_headers: list[str], method: str,
+) -> str | None:
+    if not proof_headers:
+        return None
+    proof = dpop.validate_dpop_proof(proof_headers, method=method, url=DPOP_TOKEN_ENDPOINT_URL)
+    await dpop.claim_dpop_proof(redis, proof, receiver="token-guard")
+    return proof.thumbprint
+
+
 async def consume_authorization_code(
     redis: Redis, code: str, client_id: str, redirect_uri: str, code_verifier: str,
     *, proof_thumbprint: str | None = None,
@@ -339,26 +351,28 @@ class InvalidRefreshScope(ValueError):
 
 
 def rotate_refresh_token(
-    client_id: str, refresh_token: str, requested_scopes: list[str]
+    client_id: str, refresh_token: str, requested_scopes: list[str],
+    *, proof_thumbprint: str | None = None,
 ) -> dict[str, object] | None:
     token_hash = hashlib.sha256(refresh_token.encode("utf-8")).digest()
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
         # Lock the family first, then read the token state after acquiring the lock.
         family = connection.execute(
             """
-            SELECT f.id, f.scopes, f.resources, f.expires_at, f.revoked_at
+            SELECT f.id, f.scopes, f.resources, f.expires_at, f.revoked_at, f.dpop_jkt
             FROM token_families AS f
             JOIN refresh_tokens AS t ON t.family_id = f.id
             WHERE t.token_hash = %s AND f.client_id = %s
-              -- Reserve bound grants for the DPoP refresh flow.
-              AND f.dpop_jkt IS NULL
             FOR UPDATE OF f
             """,
             (token_hash, client_id),
         ).fetchone()
         if family is None:
             return None
-        family_id, scopes, resources, family_expires_at, revoked_at = family
+        family_id, scopes, resources, family_expires_at, revoked_at, dpop_jkt = family
+        # Check the sender binding before consumed-token reuse can revoke the family.
+        if dpop_jkt != proof_thumbprint:
+            return None
         now = datetime.now(timezone.utc)
         if revoked_at is not None or family_expires_at <= now:
             return None
@@ -411,7 +425,7 @@ def rotate_refresh_token(
             "access_token": access_token,
             "refresh_token": successor,
             "refresh_token_expires_at": refresh_expires_at,
-            "token_type": "Bearer",
+            "token_type": "DPoP" if dpop_jkt else "Bearer",
             "expires_in": int((access_expires_at - now).total_seconds()),
             "scope": " ".join(access_scopes),
         }

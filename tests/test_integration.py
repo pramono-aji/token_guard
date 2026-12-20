@@ -63,15 +63,16 @@ def introspect(token, client="orders-api", secret="integration-orders-only"):
     return json.loads(body)
 
 
-def refresh_response(token):
+def refresh_response(token, *, proof=None):
+    headers = {"DPoP": proof} if proof is not None else None
     status, _, body = request(TG + "/token", {
         "grant_type": "refresh_token", "client_id": "integration-demo", "refresh_token": token,
-    })
+    }, headers)
     return status, json.loads(body)
 
 
-def refresh(token, status):
-    actual_status, body = refresh_response(token)
+def refresh(token, status, *, proof=None):
+    actual_status, body = refresh_response(token, proof=proof)
     assert actual_status == status, f"/token: expected {status}, got {actual_status}"
     return body
 
@@ -140,19 +141,22 @@ def test_refresh_rotation_and_family_revocation(db):
     assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_grant"
 
 
+def parallel_refresh_responses(token, proofs):
+    request_count = len(proofs)
+    start = Barrier(request_count, timeout=10)
+
+    def submit_refresh(proof):
+        start.wait()
+        return refresh_response(token, proof=proof)
+
+    with ThreadPoolExecutor(max_workers=request_count) as executor:
+        return list(executor.map(submit_refresh, proofs))
+
+
 def test_concurrent_refresh_allows_only_one_success(db):
     _, _, _, refresh_token = seed_grant(db)
     request_count = 100
-    start = Barrier(request_count, timeout=10)
-
-    def submit_refresh():
-        start.wait()
-        return refresh_response(refresh_token)
-
-    with ThreadPoolExecutor(max_workers=request_count) as executor:
-        pending = [executor.submit(submit_refresh) for _ in range(request_count)]
-        responses = [future.result() for future in pending]
-
+    responses = parallel_refresh_responses(refresh_token, [None] * request_count)
     outcomes = Counter((status, body.get("error")) for status, body in responses)
     assert outcomes == {(200, None): 1, (400, "invalid_grant"): request_count - 1}
 

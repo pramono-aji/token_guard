@@ -148,7 +148,8 @@ A validated proof reserves its identifier with one atomic `SET NX EX`. The
 receiver is a server-configured identifier shared by replicas. Each reservation
 stores a marker for 65 seconds, covering the 60-second proof age limit and five
 seconds of future clock tolerance. Redis errors prevent reservation.
-Token Guard uses the receiver `token-guard` during code exchange.
+Token Guard uses the receiver `token-guard` for both code exchange and refresh,
+so a proof already used for either grant cannot be reused at `/token`.
 
 ## Completion and expiry
 

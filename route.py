@@ -497,8 +497,6 @@ async def exchange_token(request: Request) -> Response:
 
     proof_headers = request.headers.getlist("dpop")
     if grant_type == "refresh_token":
-        if proof_headers:
-            return oidc.oauth_token_error("invalid_request", "DPoP refresh is not enabled")
         refresh_token = form.get("refresh_token", [""])[0]
         if not refresh_token:
             return oidc.oauth_token_error("invalid_request", "Missing refresh_token")
@@ -506,12 +504,16 @@ async def exchange_token(request: Request) -> Response:
             return oidc.oauth_token_error("invalid_grant", "Invalid or expired refresh token")
         requested_scopes = list(dict.fromkeys(form.get("scope", [""])[0].split()))
         try:
+            proof_thumbprint = await oidc.token_proof_thumbprint(redis, proof_headers, request.method)
             refreshed = await asyncio.to_thread(
-                oidc.rotate_refresh_token, client_id, refresh_token, requested_scopes
+                oidc.rotate_refresh_token, client_id, refresh_token, requested_scopes,
+                proof_thumbprint=proof_thumbprint,
             )
+        except dpop.DPoPProofError:
+            return oidc.oauth_token_error("invalid_dpop_proof", "DPoP proof is invalid or already used")
         except oidc.InvalidRefreshScope:
             return oidc.oauth_token_error("invalid_scope", "Requested scope exceeds the original grant")
-        except psycopg.Error:
+        except (psycopg.Error, RedisError):
             return oidc.oauth_token_error("server_error", "Token service unavailable", 503)
         if refreshed is None:
             return oidc.oauth_token_error("invalid_grant", "Invalid or expired refresh token")
@@ -532,14 +534,8 @@ async def exchange_token(request: Request) -> Response:
     if redirect_uri != OAUTH_REDIRECT_URI:
         return oidc.oauth_token_error("invalid_grant", "redirect_uri does not match")
 
-    proof_thumbprint = None
     try:
-        if proof_headers:
-            proof = dpop.validate_dpop_proof(
-                proof_headers, method=request.method, url=oidc.DPOP_TOKEN_ENDPOINT_URL,
-            )
-            await dpop.claim_dpop_proof(redis, proof, receiver="token-guard")
-            proof_thumbprint = proof.thumbprint
+        proof_thumbprint = await oidc.token_proof_thumbprint(redis, proof_headers, request.method)
         grant = await oidc.consume_authorization_code(
             redis, code, client_id, redirect_uri, code_verifier, proof_thumbprint=proof_thumbprint,
         )
