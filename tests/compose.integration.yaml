@@ -104,7 +104,7 @@ services:
 
   resource-seed:
     <<: *app
-    command: ["sh", "-c", "python register_resource_server.py orders-api https://orders.example.test ORDERS_INTROSPECTION_SECRET && python register_resource_server.py billing-api https://billing.example.test BILLING_INTROSPECTION_SECRET && python register_resource_server.py inventory-api https://inventory.example.test INVENTORY_INTROSPECTION_SECRET --no-dpop"]
+    command: ["sh", "-c", "python register_resource_server.py orders-api https://orders.example.test ORDERS_INTROSPECTION_SECRET --scope orders:read && python register_resource_server.py billing-api https://billing.example.test BILLING_INTROSPECTION_SECRET --scope billing:read && python register_resource_server.py inventory-api https://inventory.example.test INVENTORY_INTROSPECTION_SECRET --no-dpop --scope inventory:read"]
     environment:
       DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
       ORDERS_INTROSPECTION_SECRET: integration-orders-only

@@ -144,6 +144,10 @@ Orders and the separate `billing-api` service use `ResourceAuthorizer` from
 Billing serves mock `GET /invoices` data with the `billing:read` scope. Each
 service configures its own client ID, secret, audience, endpoint URL, and Redis
 nonce namespace. The demo continues to call Orders.
+Each resource-server registration also lists its API scopes. Token Guard accepts
+an API scope at `/authorize` only when a requested, enabled resource server
+allows it. Identity scopes (`openid`, `profile`, and `email`) do not require an
+API resource. Token Guard checks this policy again before issuing a code.
 
 For a bound token, send `Authorization: DPoP <access_token>` and a fresh signed
 `DPoP` proof for `GET` at the configured `ORDERS_API_URL`. Orders checks the
@@ -168,7 +172,7 @@ Migration `0004_resource_servers.sql` creates the table automatically on both
 new and existing development databases, preserving their data.
 
 To register another API, set its secret in an environment variable and run
-`python register_resource_server.py <client_id> <audience> <secret_env>` inside
+`python register_resource_server.py <client_id> <audience> <secret_env> --scope <api_scope>` inside
 the Token Guard image. Pass the same secret and audience to the new API. Add
 its audience and scopes to the intended `oauth_clients` registration if that
 client should be able to request them. Use HTTPS for introspection outside the

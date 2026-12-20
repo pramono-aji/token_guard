@@ -471,6 +471,52 @@ def test_denied_consent_returns_to_demo(browser):
     assert b"Authorization denied" in page
 
 
+def test_authorize_requires_matching_resource_scopes():
+    def authorize(scopes, resources):
+        verifier = secrets.token_urlsafe(32)
+        challenge = base64.urlsafe_b64encode(digest(verifier).digest()).rstrip(b"=").decode()
+        params = [
+            ("client_id", "integration-demo"), ("redirect_uri", DEMO + "/callback"),
+            ("response_type", "code"), ("state", secrets.token_urlsafe(32)),
+            ("scope", scopes), ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+            ("dpop_jkt", ECKey.generate_key("P-256").thumbprint()),
+            *(("resource", resource) for resource in resources),
+        ]
+        return request(TG + "/authorize?" + urlencode(params))
+
+    for scopes, resources in (
+        ("openid orders:read", [BILLING_AUDIENCE]),
+        ("openid billing:read", [ORDERS_AUDIENCE]),
+        ("openid orders:read", []),
+    ):
+        status, headers, body = authorize(scopes, resources)
+        assert status == 400 and "Location" not in headers
+        assert json.loads(body)["error"] == "invalid_scope"
+    for scopes, resources in (
+        ("openid orders:read", [ORDERS_AUDIENCE]),
+        ("openid billing:read", [BILLING_AUDIENCE]),
+        ("openid orders:read billing:read", [ORDERS_AUDIENCE, BILLING_AUDIENCE]),
+        ("openid profile email", []),
+    ):
+        status, headers, _ = authorize(scopes, resources)
+        assert status == 302 and headers["Location"].startswith("/login?")
+
+
+def test_resource_scope_change_blocks_code_issue(browser, db):
+    fields, _ = consent_form(browser)
+    before = db.execute("SELECT count(*) FROM consent_decisions WHERE client_id = 'integration-demo'").fetchone()[0]
+    try:
+        db.execute("UPDATE resource_servers SET allowed_scopes = '{}' WHERE client_id = 'orders-api'")
+        _, body = call(TG + "/consent", 400,
+                       {**fields, "decision": "approved"},
+                       {"Accept": "application/json"}, opener=browser)
+        assert json.loads(body)["error"] == "invalid_scope"
+        assert db.execute("SELECT count(*) FROM consent_decisions WHERE client_id = 'integration-demo'").fetchone()[0] == before
+    finally:
+        db.execute("UPDATE resource_servers SET allowed_scopes = '{orders:read}' WHERE client_id = 'orders-api'")
+
+
 def test_registered_clients_are_isolated(browser, db):
     first, second = "integration-demo", "integration-second"
     first_uri = DEMO + "/callback"

@@ -92,6 +92,15 @@ async def authorize(request: Request) -> Response:
                                              pending.get("requested_scopes", []),
                                              pending.get("requested_resources", [])):
             return oidc.authorization_error("unauthorized_client", "Client registration changed")
+        try:
+            permitted = await asyncio.to_thread(
+                oidc.resource_scopes_permitted,
+                pending.get("requested_scopes", []), pending.get("requested_resources", []),
+            )
+        except psycopg.Error:
+            return oidc.authorization_error("server_error", "Resource registry unavailable", 503)
+        if not permitted:
+            return oidc.authorization_error("invalid_scope", "Scope and resource registration changed")
     else:
         allowed_parameters = {
             "client_id",
@@ -149,6 +158,12 @@ async def authorize(request: Request) -> Response:
             return oidc.authorization_error("invalid_request", "A valid S256 PKCE challenge is required")
         if any(not item or item not in client.allowed_resources for item in resource_values):
             return oidc.authorization_error("invalid_target", "One or more resources are not allowed")
+        try:
+            permitted = await asyncio.to_thread(oidc.resource_scopes_permitted, scopes, resource_values)
+        except psycopg.Error:
+            return oidc.authorization_error("server_error", "Resource registry unavailable", 503)
+        if not permitted:
+            return oidc.authorization_error("invalid_scope", "Scopes do not match the requested resources")
         if nonce is not None and len(nonce) > 512:
             return oidc.authorization_error("invalid_request", "Invalid nonce")
         if not dpop.is_thumbprint(dpop_jkt):
@@ -270,6 +285,15 @@ async def show_consent(request: Request) -> Response:
                                          pending.get("requested_scopes", []),
                                          pending.get("requested_resources", [])):
         return oidc.authorization_error("unauthorized_client", "Client registration changed")
+    try:
+        permitted = await asyncio.to_thread(
+            oidc.resource_scopes_permitted,
+            pending.get("requested_scopes", []), pending.get("requested_resources", []),
+        )
+    except psycopg.Error:
+        return oidc.authorization_error("server_error", "Resource registry unavailable", 503)
+    if not permitted:
+        return oidc.authorization_error("invalid_scope", "Scope and resource registration changed")
 
     try:
         user_id = await oidc.get_session_user_id(request, redis)
@@ -381,6 +405,15 @@ async def submit_consent(request: Request) -> Response:
                                          pending.get("requested_scopes", []),
                                          pending.get("requested_resources", [])):
         return oidc.authorization_error("unauthorized_client", "Client registration changed")
+    try:
+        permitted = await asyncio.to_thread(
+            oidc.resource_scopes_permitted,
+            pending.get("requested_scopes", []), pending.get("requested_resources", []),
+        )
+    except psycopg.Error:
+        return oidc.authorization_error("server_error", "Resource registry unavailable", 503)
+    if not permitted:
+        return oidc.authorization_error("invalid_scope", "Scope and resource registration changed")
 
     try:
         user_id = await oidc.get_session_user_id(request, redis)

@@ -2,6 +2,7 @@ CREATE TABLE resource_servers (
     client_id TEXT PRIMARY KEY,
     secret_hash BYTEA NOT NULL,
     audience TEXT NOT NULL UNIQUE,
+    allowed_scopes TEXT[] NOT NULL DEFAULT '{}',
     dpop_enabled BOOLEAN NOT NULL DEFAULT TRUE,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -12,5 +13,6 @@ CREATE TABLE resource_servers (
     ),
     CONSTRAINT resource_servers_audience_valid CHECK (
         audience <> '' AND audience !~ '[[:space:]]'
-    )
+    ),
+    CONSTRAINT resource_servers_scopes_valid CHECK (array_position(allowed_scopes, NULL) IS NULL)
 );

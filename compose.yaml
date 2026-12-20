@@ -91,7 +91,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    command: ["sh", "-c", "python register_resource_server.py orders-api \"$$ORDERS_API_AUDIENCE\" ORDERS_INTROSPECTION_SECRET && python register_resource_server.py billing-api \"$$BILLING_API_AUDIENCE\" BILLING_INTROSPECTION_SECRET"]
+    command: ["sh", "-c", "python register_resource_server.py orders-api \"$$ORDERS_API_AUDIENCE\" ORDERS_INTROSPECTION_SECRET --scope orders:read && python register_resource_server.py billing-api \"$$BILLING_API_AUDIENCE\" BILLING_INTROSPECTION_SECRET --scope billing:read"]
     environment:
       DATABASE_URL: ${DATABASE_URL}
       ORDERS_API_AUDIENCE: ${ORDERS_API_AUDIENCE:-}

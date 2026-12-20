@@ -52,6 +52,7 @@ ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900")
 ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
 REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "604800"))
 TOKEN_FAMILY_TTL_SECONDS = int(os.environ.get("TOKEN_FAMILY_TTL_SECONDS", "2592000"))
+IDENTITY_SCOPES = frozenset({"openid", "profile", "email"})
 REFRESH_RETRY_GRACE_SECONDS = 15
 DPOP_TOKEN_NONCE_TTL_SECONDS = 60
 
@@ -60,6 +61,20 @@ DPOP_TOKEN_NONCE_TTL_SECONDS = 60
 class ResourceServer:
     audience: str
     dpop_enabled: bool
+
+
+def resource_scopes_permitted(scopes: list[str], resources: list[str]) -> bool:
+    """Require each API scope to belong to a requested, enabled resource."""
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        rows = connection.execute(
+            "SELECT audience, allowed_scopes FROM resource_servers WHERE enabled AND audience = ANY(%s)",
+            (resources,),
+        ).fetchall()
+    if len(rows) != len(set(resources)):
+        return False
+    api_scopes = set(scopes) - IDENTITY_SCOPES
+    allowed = set().union(*(row[1] for row in rows))
+    return api_scopes.issubset(allowed)
 
 
 def authenticate_resource_server(authorization: str) -> ResourceServer | None:
