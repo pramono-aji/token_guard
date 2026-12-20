@@ -1,7 +1,9 @@
-FROM python:3.13-slim
+ARG PLAYWRIGHT_VERSION=1.66.0
+FROM mcr.microsoft.com/playwright/python:v${PLAYWRIGHT_VERSION}-noble
+ARG PLAYWRIGHT_VERSION
 
 WORKDIR /integration
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt 'pytest>=8,<10'
-COPY tests/test_integration.py ./
+RUN pip install --no-cache-dir -r requirements.txt 'pytest>=8,<10' "playwright==${PLAYWRIGHT_VERSION}"
+COPY tests/test_integration.py tests/test_browser.py ./
 CMD ["python", "-m", "pytest", "-q"]

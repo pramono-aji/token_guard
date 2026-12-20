@@ -66,6 +66,11 @@ reuse, and invalid upstream state and nonce. The tests use an HTTP cookie jar
 and the test provider, so they cover the protocol flow without a Google
 account or a browser.
 
+The Chromium test runs in the same stack with Playwright. It clicks through
+sign-in and consent, then verifies that one Sign out click clears both browser
+cookies and both Redis sessions. Run it alone with
+`python3 scripts/run_integration.py -k browser`.
+
 ### Protected Orders API
 
 The separate `orders-api` service serves `GET /orders` on the Compose network.

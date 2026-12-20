@@ -18,8 +18,8 @@ import pytest
 from redis import Redis
 
 
-TG = "http://token-guard:3000"
-DEMO = "http://demo-client:5000"
+TG = "http://token-guard.integration.test:3000"
+DEMO = "http://demo-client.integration.test:5000"
 ORDERS = "http://orders-api:3000"
 ORDERS_AUDIENCE = "https://orders.example.test"
 BILLING_AUDIENCE = "https://billing.example.test"
@@ -168,8 +168,14 @@ def test_logout_revokes_family_and_clears_both_sessions(db):
         redis.set(guard_key, json.dumps({"user_id": str(user)}), ex=120)
         redis.set(demo_key, demo_record(demo_key, access, refresh_token), ex=120)
 
-        demo_headers = {"Cookie": f"tg_demo_session={demo_cookie}", "Sec-Fetch-Site": "same-origin"}
-        _, page = call(DEMO + "/logout/start", 200, headers=demo_headers)
+        demo_headers = {"Cookie": f"tg_demo_session={demo_cookie}"}
+        call(DEMO + "/logout/start", 403, headers=demo_headers)
+        _, home = call(DEMO, 200, headers=demo_headers)
+        link = re.search(rb'href="(/logout/start\?intent=[A-Za-z0-9_-]{43})"', home)
+        assert link is not None, "expected a session-bound sign-out link"
+        start_url = DEMO + link[1].decode()
+        _, page = call(start_url, 200, headers=demo_headers)
+        call(start_url, 403, headers=demo_headers)
         ticket = re.search(rb'name="logout_request" value="([A-Za-z0-9_-]{43})"', page)
         assert ticket is not None, "expected a one-time logout request in the demo form"
         form = {"logout_request": ticket[1].decode()}
@@ -182,7 +188,7 @@ def test_logout_revokes_family_and_clears_both_sessions(db):
         callback = headers["Location"]
         destination = urlsplit(callback)
         assert (destination.scheme, destination.netloc, destination.path) == (
-            "http", "demo-client:5000", "/logout/callback",
+            "http", "demo-client.integration.test:5000", "/logout/callback",
         )
         headers, _ = call(callback, 303, headers=demo_headers)
         assert headers["Location"] == "/signed-out"

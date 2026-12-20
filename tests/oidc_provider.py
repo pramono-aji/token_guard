@@ -17,7 +17,7 @@ from joserfc.jwk import RSAKey
 ISSUER = "http://oidc-provider:3000"
 CLIENT_ID = "integration-upstream"
 CLIENT_SECRET = "integration-upstream-only"
-CALLBACK = "http://token-guard:3000/oidc/callback"
+CALLBACK = "http://token-guard.integration.test:3000/oidc/callback"
 KEY_ID = "upstream-integration-key"
 signing_key = RSAKey.generate_key(2048, {"kid": KEY_ID, "use": "sig", "alg": "RS256"})
 codes: dict[str, tuple[str, str, float]] = {}

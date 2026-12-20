@@ -46,12 +46,12 @@ services:
     environment:
       GOOGLE_OIDC_CLIENT_ID: integration-upstream
       GOOGLE_OIDC_CLIENT_SECRET: integration-upstream-only
-      GOOGLE_OIDC_REDIRECT_URI: http://token-guard:3000/oidc/callback
+      GOOGLE_OIDC_REDIRECT_URI: http://token-guard.integration.test:3000/oidc/callback
       GOOGLE_AUTHORIZATION_ENDPOINT: http://oidc-provider:3000/authorize
       DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
       REDIS_URL: redis://redis:6379/0
       OAUTH_CLIENT_ID: integration-demo
-      OAUTH_REDIRECT_URI: http://demo-client:5000/callback
+      OAUTH_REDIRECT_URI: http://demo-client.integration.test:5000/callback
       OAUTH_ALLOWED_SCOPES: openid profile email orders:read
       OAUTH_ALLOWED_RESOURCES: https://orders.example.test
       TOKEN_GUARD_PRIVATE_KEY_B64: ${INTEGRATION_SIGNING_KEY_B64:?Use scripts/run_integration.py}
@@ -60,6 +60,10 @@ services:
       ORDERS_API_AUDIENCE: https://orders.example.test
       ORDERS_INTROSPECTION_SECRET: integration-orders-only
       RESOURCE_SERVERS_JSON: '[{"client_id":"billing-api","secret":"integration-billing-only","audience":"https://billing.example.test"}]'
+    networks:
+      default:
+        aliases:
+          - token-guard.integration.test
     depends_on:
       oidc-provider:
         condition: service_healthy
@@ -91,8 +95,8 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       DEMO_CLIENT_ID: integration-demo
-      DEMO_CLIENT_REDIRECT_URI: http://demo-client:5000/callback
-      TOKEN_GUARD_AUTHORIZE_URL: http://token-guard:3000/authorize
+      DEMO_CLIENT_REDIRECT_URI: http://demo-client.integration.test:5000/callback
+      TOKEN_GUARD_AUTHORIZE_URL: http://token-guard.integration.test:3000/authorize
       TOKEN_GUARD_TOKEN_URL: http://token-guard:3000/token
       TOKEN_GUARD_JWKS_URL: http://token-guard:3000/.well-known/jwks.json
       TOKEN_GUARD_ISSUER: http://token-guard:3000
@@ -100,6 +104,10 @@ services:
       ORDERS_API_URL: http://orders-api:3000/orders
       DEMO_CLIENT_SCOPE: openid profile email orders:read
       DEMO_SESSION_ENCRYPTION_KEY_B64: ${INTEGRATION_SESSION_KEY_B64:?Use scripts/run_integration.py}
+    networks:
+      default:
+        aliases:
+          - demo-client.integration.test
     depends_on:
       token-guard:
         condition: service_healthy
@@ -108,6 +116,8 @@ services:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
 
   pytest:
+    init: true
+    shm_size: 256m
     build:
       context: ..
       dockerfile: tests/Dockerfile

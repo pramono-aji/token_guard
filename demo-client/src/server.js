@@ -18,7 +18,6 @@ const ordersUrl = process.env.ORDERS_API_URL ?? "http://localhost:3001/orders";
 const transactionTtlSeconds = Number(process.env.DEMO_OAUTH_TRANSACTION_TTL_SECONDS ?? "600");
 const stateCookieName = "tg_demo_state";
 const sessionCookieName = "tg_demo_session";
-const signOutLink = '<a class="button" href="/logout/start">Sign out</a>';
 const sessionKeyB64 = process.env.DEMO_SESSION_ENCRYPTION_KEY_B64 ?? "";
 const sessionEncryptionKey = Buffer.from(sessionKeyB64, "base64");
 if (sessionEncryptionKey.length !== 32 || sessionEncryptionKey.toString("base64") !== sessionKeyB64) {
@@ -218,12 +217,24 @@ function renderGreeting(session) {
   return `<p class="greeting">Hi, ${escapeHtml(name || "there")}</p>`;
 }
 
-async function startLogout(request, response) {
-  if (request.headers["sec-fetch-site"] !== "same-origin") {
+async function signOutLink(sessionKey) {
+  const intent = randomBytes(32).toString("base64url");
+  await redis.set(`tg:demo:logout:intent:${hash(intent)}`, sessionKey, { EX: 900 });
+  return `<a class="button" href="/logout/start?intent=${intent}">Sign out</a>`;
+}
+
+async function startLogout(request, response, url) {
+  const sessionKey = demoSessionKey(request);
+  const intents = url.searchParams.getAll("intent");
+  if (!sessionKey || intents.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(intents[0])) {
     page(response, 403, "Sign-out unavailable", "Start sign-out from the demo page.");
     return;
   }
-  const sessionKey = demoSessionKey(request);
+  const intentKey = `tg:demo:logout:intent:${hash(intents[0])}`;
+  if (await redis.get(intentKey) !== sessionKey || await redis.getDel(intentKey) !== sessionKey) {
+    page(response, 403, "Sign-out link expired", "Return to the demo for a new sign-out link.");
+    return;
+  }
   const session = await loadDemoSession(sessionKey);
   if (!session) {
     page(response, 400, "Session expired", "Return to the demo to sign in again.");
@@ -526,9 +537,10 @@ const server = createServer((request, response) => {
         return;
       }
       if (url.pathname === "/") {
-        const session = await loadDemoSession(demoSessionKey(request));
+        const sessionKey = demoSessionKey(request);
+        const session = await loadDemoSession(sessionKey);
         if (session) {
-          page(response, 200, "Token Guard demo client", renderGreeting(session) + signOutLink);
+          page(response, 200, "Token Guard demo client", renderGreeting(session) + await signOutLink(sessionKey));
           return;
         }
         page(
@@ -548,7 +560,7 @@ const server = createServer((request, response) => {
         return;
       }
       if (url.pathname === "/logout/start") {
-        await startLogout(request, response);
+        await startLogout(request, response, url);
         return;
       }
       if (url.pathname === "/logout/callback") {
@@ -582,8 +594,10 @@ const server = createServer((request, response) => {
             `<h2>${label}</h2><pre class="token-output">${escapeHtml(value)}</pre>`
           )).join("");
           const tokenMarkup = `<p>Token Guard returned these values. They are shown once and disappear when you refresh this page.</p>${tokenSections}`;
-          const session = await loadDemoSession(demoSessionKey(request));
-          page(response, 200, "Authorization complete", renderGreeting(session) + renderOrders(tokens.orders) + signOutLink + tokenMarkup);
+          const sessionKey = demoSessionKey(request);
+          const session = await loadDemoSession(sessionKey);
+          const logoutLink = session ? await signOutLink(sessionKey) : "";
+          page(response, 200, "Authorization complete", renderGreeting(session) + renderOrders(tokens.orders) + logoutLink + tokenMarkup);
           return;
         }
         if (result === "approved") {
