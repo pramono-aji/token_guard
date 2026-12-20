@@ -38,6 +38,9 @@ TOKEN_GUARD_AUTHZ_FLOW_COOKIE = os.environ.get("TOKEN_GUARD_AUTHZ_FLOW_COOKIE", 
 TOKEN_GUARD_PRIVATE_KEY_B64 = os.environ.get("TOKEN_GUARD_PRIVATE_KEY_B64", "")
 TOKEN_GUARD_KEY_ID = os.environ.get("TOKEN_GUARD_KEY_ID", "")
 TOKEN_GUARD_ISSUER = os.environ.get("TOKEN_GUARD_ISSUER", "http://localhost:3000")
+DPOP_TOKEN_ENDPOINT_URL = os.environ.get("DPOP_TOKEN_ENDPOINT_URL") or (
+    TOKEN_GUARD_ISSUER.rstrip("/") + "/token"
+)
 ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900"))
 ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
 REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "604800"))
@@ -119,6 +122,8 @@ def introspect_access_token(token: str, audience: str) -> dict[str, object]:
               AND a.expires_at > statement_timestamp()
               AND f.expires_at > statement_timestamp()
               AND f.revoked_at IS NULL
+              -- Keep bound tokens inactive until resource servers can check DPoP.
+              AND f.dpop_jkt IS NULL
             """,
             (token_hash, audience),
         ).fetchone()
@@ -188,9 +193,10 @@ def oauth_token_error(error: str, description: str, status_code: int = 400) -> J
 
 
 async def consume_authorization_code(
-    redis: Redis, code: str, client_id: str, redirect_uri: str, code_verifier: str
+    redis: Redis, code: str, client_id: str, redirect_uri: str, code_verifier: str,
+    *, proof_thumbprint: str | None = None,
 ) -> dict[str, object] | None:
-    """Verify code binding and PKCE, consuming the code atomically on success."""
+    """Verify code bindings and PKCE, consuming the code atomically on success."""
     if not code or any(
         char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
         for char in code
@@ -214,10 +220,13 @@ async def consume_authorization_code(
     if payload.client_id ~= ARGV[1] or payload.redirect_uri ~= ARGV[2]
        or payload.code_challenge ~= ARGV[3]
        or payload.code_challenge_method ~= 'S256' then return false end
+    local dpop_jkt = payload.dpop_jkt
+    if dpop_jkt ~= nil and dpop_jkt ~= cjson.null
+       and dpop_jkt ~= ARGV[4] then return false end
     redis.call('DEL', KEYS[1])
     return value
     """
-    value = await redis.eval(script, 1, key, client_id, redirect_uri, challenge)
+    value = await redis.eval(script, 1, key, client_id, redirect_uri, challenge, proof_thumbprint or "")
     if not value:
         return None
     try:
@@ -263,6 +272,7 @@ def store_initial_token_grant(
     audiences: list[str],
     issued_at: int,
     access_expires_at: int,
+    dpop_jkt: str | None = None,
 ) -> tuple[str, str, int]:
     family_id = uuid4()
     created_at = datetime.fromtimestamp(issued_at, timezone.utc)
@@ -272,10 +282,10 @@ def store_initial_token_grant(
         connection.execute(
             """
             INSERT INTO token_families
-                (id, user_id, client_id, scopes, resources, created_at, expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                (id, user_id, client_id, scopes, resources, created_at, expires_at, dpop_jkt)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (family_id, UUID(user_id), client_id, scopes, resources, created_at, family_expires_at),
+            (family_id, UUID(user_id), client_id, scopes, resources, created_at, family_expires_at, dpop_jkt),
         )
         return _insert_token_pair(
             connection,
@@ -340,6 +350,8 @@ def rotate_refresh_token(
             FROM token_families AS f
             JOIN refresh_tokens AS t ON t.family_id = f.id
             WHERE t.token_hash = %s AND f.client_id = %s
+              -- Reserve bound grants for the DPoP refresh flow.
+              AND f.dpop_jkt IS NULL
             FOR UPDATE OF f
             """,
             (token_hash, client_id),

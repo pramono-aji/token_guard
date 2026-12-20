@@ -25,6 +25,15 @@ session. Reusing a consumed refresh token revokes its family and returns
 `invalid_grant`. An optional `scope` can narrow the new access token to a subset
 of the original grant.
 
+### DPoP code exchange
+
+Send `dpop_jkt` to `/authorize` to bind the authorization code to the
+client's public key. At `POST /token`, send a fresh signed proof in the
+`DPoP` header. Its `htu` must match `DPOP_TOKEN_ENDPOINT_URL`, which defaults
+to the configured issuer followed by `/token`. A valid proof issues opaque
+tokens with `token_type: DPoP`. Refresh and Orders access for these tokens
+remain disabled until those endpoints enforce DPoP.
+
 ### Sign out
 
 The demo submits one browser POST to Token Guard's `/logout`. Token Guard

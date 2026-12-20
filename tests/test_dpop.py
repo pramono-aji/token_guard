@@ -2,15 +2,18 @@ import asyncio
 import base64
 from dataclasses import replace
 import hashlib
+import json
 import os
 import secrets
 import time
+from urllib.parse import urlencode
 
 from joserfc import jwt
 from joserfc.jwk import ECKey
 from psycopg.errors import CheckViolation
 import pytest
-from redis.asyncio import Redis
+from redis import Redis
+from redis.asyncio import Redis as AsyncRedis
 
 from dpop import (
     DPoPProofError,
@@ -18,7 +21,10 @@ from dpop import (
     claim_dpop_proof,
     validate_dpop_proof,
 )
-from test_integration import db, seed_grant
+from test_integration import (
+    DEMO, ORDERS, TG, browser, call, consent_form, db, digest, introspect, refresh,
+    seed_grant, submit_consent,
+)
 
 
 TOKEN_URL = "https://guard.example.test/token"
@@ -117,7 +123,7 @@ def test_dpop_replay_claim_is_atomic_and_scoped_to_receiver(proof_key):
     receiver = "dpop-test-" + secrets.token_hex(8)
 
     async def exercise_redis():
-        async with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        async with AsyncRedis.from_url(os.environ["REDIS_URL"]) as redis:
             results = await asyncio.gather(
                 *(claim_dpop_proof(redis, proof, receiver=receiver) for _ in range(10)),
                 return_exceptions=True,
@@ -148,3 +154,80 @@ def test_dpop_thumbprint_column_is_nullable_and_validated(db, proof_key):
 
     with pytest.raises(CheckViolation):
         db.execute(update, ("invalid key thumbprint", family))
+
+
+@pytest.mark.parametrize("thumbprints", [
+    ("",),
+    ("A" * 42 + "B",),
+    ("A" * 43, "A" * 43),
+])
+def test_authorize_rejects_invalid_or_repeated_dpop_jkt(browser, thumbprints):
+    headers, _ = call(DEMO + "/login", 302, opener=browser)
+    query = urlencode([("dpop_jkt", value) for value in thumbprints])
+    _, body = call(headers["Location"] + "&" + query, 400, opener=browser)
+    assert json.loads(body)["error"] == "invalid_request"
+
+
+def authorization_code_form(browser, *, thumbprint=None):
+    parameters = {"dpop_jkt": thumbprint} if thumbprint is not None else ()
+    fields, state = consent_form(browser, authorization_parameters=parameters)
+    _, query = submit_consent(browser, fields, state, "approved")
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        pending = json.loads(redis.get("tg:demo:oauth:" + digest(state).hexdigest()))
+    return {
+        "grant_type": "authorization_code", "client_id": "integration-demo",
+        "code": query["code"][0], "redirect_uri": DEMO + "/callback",
+        "code_verifier": pending["codeVerifier"],
+    }
+
+
+def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
+    form = authorization_code_form(browser, thumbprint=proof_key.thumbprint())
+    token_url = "http://token-guard:3000/token"
+    proof_claims = {"htu": token_url}
+
+    _, body = call(TG + "/token", 400, form)
+    assert json.loads(body)["error"] == "invalid_grant"
+
+    wrong_key = ECKey.generate_key("P-256")
+    wrong_proof = sign_proof(wrong_key, claims=proof_claims)
+    _, body = call(TG + "/token", 400, form, {"DPoP": wrong_proof})
+    assert json.loads(body)["error"] == "invalid_grant"
+
+    wrong_uri = sign_proof(proof_key, claims={"htu": TG + "/token"})
+    _, body = call(TG + "/token", 400, form, {"DPoP": wrong_uri})
+    assert json.loads(body)["error"] == "invalid_dpop_proof"
+
+    first_proof = sign_proof(proof_key, claims=proof_claims)
+    wrong_verifier = {**form, "code_verifier": secrets.token_urlsafe(32)}
+    _, body = call(TG + "/token", 400, wrong_verifier, {"DPoP": first_proof})
+    assert json.loads(body)["error"] == "invalid_grant"
+    _, body = call(TG + "/token", 400, form, {"DPoP": first_proof})
+    assert json.loads(body)["error"] == "invalid_dpop_proof"
+
+    fresh_proof = sign_proof(proof_key, claims=proof_claims)
+    _, body = call(TG + "/token", 200, form, {"DPoP": fresh_proof})
+    tokens = json.loads(body)
+    assert tokens["token_type"] == "DPoP"
+    assert db.execute(
+        """SELECT f.dpop_jkt
+           FROM token_families AS f
+           JOIN access_tokens AS a ON a.family_id = f.id
+           JOIN refresh_tokens AS r ON r.family_id = f.id
+           WHERE a.token_hash = %s AND r.token_hash = %s""",
+        (digest(tokens["access_token"]).digest(), digest(tokens["refresh_token"]).digest()),
+    ).fetchone() == (proof_key.thumbprint(),)
+
+    unused_proof = sign_proof(proof_key, claims=proof_claims)
+    _, body = call(TG + "/token", 400, form, {"DPoP": unused_proof})
+    assert json.loads(body)["error"] == "invalid_grant"
+    assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_grant"
+    assert introspect(tokens["access_token"]) == {"active": False}
+    call(ORDERS + "/orders", 401, headers={"Authorization": f"Bearer {tokens['access_token']}"})
+
+
+def test_valid_proof_binds_tokens_even_when_code_has_no_dpop_jkt(browser, proof_key):
+    form = authorization_code_form(browser)
+    proof = sign_proof(proof_key, claims={"htu": "http://token-guard:3000/token"})
+    _, body = call(TG + "/token", 200, form, {"DPoP": proof})
+    assert json.loads(body)["token_type"] == "DPoP"

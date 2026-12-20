@@ -35,6 +35,10 @@ class DPoPProof:
     expires_at: float
 
 
+def is_thumbprint(value: str) -> bool:
+    return _BASE64URL_32_BYTES.fullmatch(value) is not None
+
+
 def _public_key(signature: CompactSignature) -> ECKey:
     headers = signature.headers()
     jwk = headers.get("jwk")
@@ -120,7 +124,7 @@ def validate_dpop_proof(
 
     thumbprint = jwk_thumbprint(token.header["jwk"])
     if expected_thumbprint is not None and (
-        not _BASE64URL_32_BYTES.fullmatch(expected_thumbprint)
+        not is_thumbprint(expected_thumbprint)
         or not hmac.compare_digest(thumbprint, expected_thumbprint)
     ):
         raise DPoPProofError("DPoP proof key does not match the binding")

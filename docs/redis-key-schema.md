@@ -46,6 +46,7 @@ TTL: 10 minutes.
   "client_state": "opaque-client-state",
   "code_challenge": "base64url-sha256-challenge",
   "code_challenge_method": "S256",
+  "dpop_jkt": "optional-base64url-jwk-thumbprint",
   "requested_scopes": ["orders:read"],
   "requested_resources": ["https://api.example.test/orders"],
   "nonce": "client-oidc-nonce-or-null",
@@ -105,6 +106,7 @@ redirect URI; do not log it.
   "user_id": "application-generated-user-uuid",
   "code_challenge": "base64url-sha256-challenge",
   "code_challenge_method": "S256",
+  "dpop_jkt": "optional-base64url-jwk-thumbprint",
   "granted_scopes": ["orders:read"],
   "granted_resources": ["https://api.example.test/orders"],
   "nonce": "client-oidc-nonce-or-null",
@@ -112,9 +114,10 @@ redirect URI; do not log it.
 }
 ```
 
-At `/token`, check the client, exact redirect URI, PKCE verifier, and expiry,
-then atomically delete the key only if all checks succeed. A Redis Lua script
-performs the check-and-delete so concurrent redemptions cannot both succeed.
+At `/token`, check the client, exact redirect URI, PKCE verifier, expiry, and
+any stored DPoP thumbprint. A Redis Lua script checks the code against the
+validated proof's thumbprint and deletes the code only if all checks pass.
+Concurrent redemptions cannot both succeed.
 A missing key (including after successful deletion) is rejected as an invalid
 grant. Token Guard stores access and refresh token hashes in PostgreSQL and
 returns the raw opaque tokens to the client. When requested, it also returns a
@@ -144,8 +147,8 @@ value. Logout deletes this key and clears the cookie.
 A validated proof reserves its identifier with one atomic `SET NX EX`. The
 receiver is a server-configured identifier shared by replicas. Each reservation
 stores a marker for 65 seconds, covering the 60-second proof age limit and five
-seconds of future clock tolerance. Redis errors prevent reservation. This
-helper is ready to call when the token and resource endpoints adopt DPoP.
+seconds of future clock tolerance. Redis errors prevent reservation.
+Token Guard uses the receiver `token-guard` during code exchange.
 
 ## Completion and expiry
 

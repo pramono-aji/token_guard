@@ -239,10 +239,12 @@ def browser():
     return build_opener(ProxyHandler({}), RejectRedirects(), HTTPCookieProcessor(CookieJar()))
 
 
-def upstream_request(browser):
+def upstream_request(browser, *, authorization_parameters=()):
     headers, _ = call(DEMO + "/login", 302, opener=browser)
     app_authorize = headers["Location"]
     assert app_authorize.startswith(TG + "/authorize?")
+    if authorization_parameters:
+        app_authorize += "&" + urlencode(authorization_parameters)
     app_state = parse_qs(urlsplit(app_authorize).query)["state"][0]
     headers, _ = call(app_authorize, 302, opener=browser)
     headers, _ = call(urljoin(TG, headers["Location"]), 302, opener=browser)
@@ -252,8 +254,8 @@ def upstream_request(browser):
     return upstream, app_state
 
 
-def consent_form(browser):
-    upstream, app_state = upstream_request(browser)
+def consent_form(browser, *, authorization_parameters=()):
+    upstream, app_state = upstream_request(browser, authorization_parameters=authorization_parameters)
     headers, _ = call(upstream, 302, opener=browser)
     headers, _ = call(headers["Location"], 303, opener=browser)
     headers, _ = call(urljoin(TG, headers["Location"]), 303, opener=browser)
