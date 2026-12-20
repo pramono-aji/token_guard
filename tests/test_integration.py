@@ -1,14 +1,15 @@
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
+from http.cookiejar import CookieJar
 from http.cookies import SimpleCookie
 import json
 import os
 import re
 import secrets
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -32,14 +33,14 @@ class RejectRedirects(HTTPRedirectHandler):
 HTTP = build_opener(ProxyHandler({}), RejectRedirects())
 
 
-def call(url, status, form=None, headers=None):
+def call(url, status, form=None, headers=None, *, opener=HTTP):
     headers = dict(headers or {})
     data = None
     if form is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         data = urlencode(form).encode("ascii")
     try:
-        response = HTTP.open(Request(url, data=data, headers=headers), timeout=8)
+        response = opener.open(Request(url, data=data, headers=headers), timeout=8)
     except HTTPError as error:
         response = error
     with response:
@@ -194,3 +195,108 @@ def test_logout_revokes_family_and_clears_both_sessions(db):
         assert refresh(refresh_token, 400)["error"] == "invalid_grant"
         call(TG + "/logout", 400, form, guard_headers)
         call(callback, 400, headers=demo_headers)
+
+
+@pytest.fixture
+def browser():
+    return build_opener(ProxyHandler({}), RejectRedirects(), HTTPCookieProcessor(CookieJar()))
+
+
+def upstream_request(browser):
+    headers, _ = call(DEMO + "/login", 302, opener=browser)
+    app_authorize = headers["Location"]
+    assert app_authorize.startswith(TG + "/authorize?")
+    app_state = parse_qs(urlsplit(app_authorize).query)["state"][0]
+    headers, _ = call(app_authorize, 302, opener=browser)
+    headers, _ = call(urljoin(TG, headers["Location"]), 302, opener=browser)
+    upstream = headers["Location"]
+    assert upstream.startswith("http://oidc-provider:3000/authorize?")
+    assert parse_qs(urlsplit(upstream).query)["state"][0] != app_state
+    return upstream, app_state
+
+
+def consent_form(browser):
+    upstream, app_state = upstream_request(browser)
+    headers, _ = call(upstream, 302, opener=browser)
+    headers, _ = call(headers["Location"], 303, opener=browser)
+    headers, _ = call(urljoin(TG, headers["Location"]), 303, opener=browser)
+    _, page = call(urljoin(TG, headers["Location"]), 200, opener=browser)
+    assert b"Review access" in page and b"orders:read" in page
+    assert ORDERS_AUDIENCE.encode() in page
+    fields = {}
+    for field in ("request_id", "csrf_token"):
+        match = re.search(fr'name="{field}" value="([A-Za-z0-9_-]+)"'.encode(), page)
+        assert match is not None, f"consent form missing {field}"
+        fields[field] = match[1].decode()
+    return fields, app_state
+
+
+def submit_consent(browser, fields, state, decision):
+    _, body = call(
+        TG + "/consent", 200, {**fields, "decision": decision},
+        {"Accept": "application/json"}, opener=browser,
+    )
+    callback = json.loads(body)["redirect_url"]
+    assert callback.startswith(DEMO + "/callback?")
+    query = parse_qs(urlsplit(callback).query)
+    assert query.get("state") == [state]
+    return callback, query
+
+
+def test_sign_in_consent_and_pkce_code_exchange(browser, db):
+    fields, state = consent_form(browser)
+    callback, query = submit_consent(browser, fields, state, "approved")
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        pending = json.loads(redis.get("tg:demo:oauth:" + digest(state).hexdigest()))
+
+    form = {
+        "grant_type": "authorization_code", "client_id": "integration-demo",
+        "code": query["code"][0], "redirect_uri": DEMO + "/callback",
+        "code_verifier": secrets.token_urlsafe(32),
+    }
+    _, body = call(TG + "/token", 400, form)
+    assert json.loads(body)["error"] == "invalid_grant"
+
+    # The demo redeems the same code through its real callback with the right verifier.
+    headers, _ = call(callback, 303, opener=browser)
+    assert headers["Location"] == "/result"
+    _, page = call(DEMO + "/result", 200, opener=browser)
+    assert b"Hi, Integration User" in page
+    assert b"ORD-1001" in page
+    assert b"tg_at_" in page and b"tg_rt_" in page
+    assert db.execute(
+        """SELECT count(*) FROM consent_decisions AS c
+           JOIN user_identities AS i ON c.user_id = i.user_id
+           WHERE i.issuer = 'http://oidc-provider:3000' AND i.subject = 'integration-user'
+             AND c.client_id = 'integration-demo' AND c.decision = 'approved'
+             AND 'orders:read' = ANY(c.granted_scopes)"""
+    ).fetchone()[0] >= 1
+
+    _, body = call(TG + "/token", 400, {**form, "code_verifier": pending["codeVerifier"]})
+    assert json.loads(body)["error"] == "invalid_grant"
+
+
+def test_denied_consent_returns_to_demo(browser):
+    fields, state = consent_form(browser)
+    callback, query = submit_consent(browser, fields, state, "denied")
+    assert query.get("error") == ["access_denied"] and "code" not in query
+    headers, _ = call(callback, 303, opener=browser)
+    assert headers["Location"] == "/result"
+    _, page = call(DEMO + "/result", 200, opener=browser)
+    assert b"Authorization denied" in page
+
+
+@pytest.mark.parametrize("invalid", ["state", "nonce"])
+def test_google_callback_rejects_invalid_state_or_nonce(browser, invalid):
+    upstream, _ = upstream_request(browser)
+    if invalid == "nonce":
+        upstream += "&test_invalid_nonce=1"
+    headers, _ = call(upstream, 302, opener=browser)
+    callback = headers["Location"]
+    if invalid == "state":
+        callback = re.sub(r"([?&]state=)[^&]+", rf"\g<1>{secrets.token_urlsafe(32)}", callback)
+    headers, _ = call(callback, 400 if invalid == "state" else 401, opener=browser)
+    cookies = SimpleCookie()
+    for value in headers.get_all("Set-Cookie", []):
+        cookies.load(value)
+    assert "tg_session" not in cookies

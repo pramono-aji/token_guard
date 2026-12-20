@@ -58,6 +58,14 @@ Orders and Billing audiences, and logout cleanup across Token Guard and the
 demo. The logout test starts from seeded, signed-in sessions and sends HTTP
 requests through the real endpoints.
 
+The sign-in tests start a local OIDC provider inside the test stack. They
+follow the demo and Token Guard redirects, submit consent, exercise both PKCE
+exchanges, and check that the signed-in result displays the user and orders.
+They also cover consent denial, a wrong PKCE verifier, authorization-code
+reuse, and invalid upstream state and nonce. The tests use an HTTP cookie jar
+and the test provider, so they cover the protocol flow without a Google
+account or a browser.
+
 ### Protected Orders API
 
 The separate `orders-api` service serves `GET /orders` on the Compose network.
