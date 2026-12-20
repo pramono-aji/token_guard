@@ -13,11 +13,14 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request as URLRequest, urlopen
 from uuid import UUID, uuid4
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from joserfc import jwt
 from joserfc.jwk import KeySet, RSAKey
 import psycopg
+from redis import Redis as SyncRedis
 from redis.asyncio import Redis
 
 import dpop
@@ -48,6 +51,7 @@ ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900")
 ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
 REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "604800"))
 TOKEN_FAMILY_TTL_SECONDS = int(os.environ.get("TOKEN_FAMILY_TTL_SECONDS", "2592000"))
+REFRESH_RETRY_GRACE_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -362,11 +366,50 @@ class InvalidRefreshScope(ValueError):
     pass
 
 
+class RefreshRetryUnavailable(ValueError):
+    pass
+
+
+@lru_cache(maxsize=1)
+def _refresh_retry_cipher() -> AESGCM:
+    try:
+        key = base64.b64decode(os.environ.get("REFRESH_RETRY_ENCRYPTION_KEY_B64", ""), validate=True)
+    except ValueError:
+        raise RefreshRetryUnavailable("Invalid refresh retry encryption key") from None
+    if len(key) != 32:
+        raise RefreshRetryUnavailable("Refresh retry requires a 32-byte encryption key")
+    return AESGCM(key)
+
+
+def _refresh_retry_key(successor_hash: bytes) -> str:
+    return f"tg:refresh:retry:{successor_hash.hex()}"
+
+
+def _load_refresh_retry(cache: SyncRedis, key: str) -> dict | None:
+    encrypted = cache.get(key)
+    if encrypted is None:
+        return None
+    try:
+        envelope = base64.b64decode(encrypted, validate=True)
+        return json.loads(_refresh_retry_cipher().decrypt(envelope[:12], envelope[12:], key.encode("ascii")))
+    except (InvalidTag, ValueError):
+        raise RefreshRetryUnavailable("Could not read the cached refresh response") from None
+
+
+def _store_refresh_retry(cache: SyncRedis, key: str, payload: dict) -> None:
+    nonce = secrets.token_bytes(12)
+    ciphertext = _refresh_retry_cipher().encrypt(nonce, json.dumps(payload).encode(), key.encode("ascii"))
+    # A cache record is only usable once the matching successor commits in PostgreSQL.
+    if not cache.set(key, base64.b64encode(nonce + ciphertext), ex=REFRESH_RETRY_GRACE_SECONDS):
+        raise RefreshRetryUnavailable("Could not cache the refresh response")
+
+
 def rotate_refresh_token(
     client_id: str, refresh_token: str, requested_scopes: list[str],
-    *, proof_thumbprint: str,
+    *, proof_thumbprint: str, retry_id: str | None, retry_cache: SyncRedis,
 ) -> dict[str, object] | None:
     token_hash = hashlib.sha256(refresh_token.encode("utf-8")).digest()
+    retry_id_hash = hashlib.sha256(retry_id.encode("ascii")).hexdigest() if retry_id else None
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
         # Lock the family first, then read the token state after acquiring the lock.
         family = connection.execute(
@@ -400,6 +443,24 @@ def rotate_refresh_token(
             return None
         token_id, expires_at, consumed_at = token
         if consumed_at is not None:
+            if retry_id_hash and now < consumed_at + timedelta(seconds=REFRESH_RETRY_GRACE_SECONDS):
+                child = connection.execute(
+                    "SELECT token_hash, consumed_at, expires_at FROM refresh_tokens WHERE parent_id = %s",
+                    (token_id,),
+                ).fetchone()
+                if child:
+                    cached = _load_refresh_retry(retry_cache, _refresh_retry_key(child[0]))
+                    if (
+                        cached and cached["request_id_hash"] == retry_id_hash
+                        and cached["requested_scopes"] == sorted(requested_scopes)
+                        and datetime.now(timezone.utc) < consumed_at + timedelta(seconds=REFRESH_RETRY_GRACE_SECONDS)
+                    ):
+                        if child[1] is not None or child[2] <= now:
+                            return None
+                        remaining = int(cached["access_expires_at"] - datetime.now(timezone.utc).timestamp())
+                        if remaining <= 0:
+                            return None
+                        return {**cached["response"], "expires_in": remaining}
             connection.execute(
                 """
                 UPDATE token_families
@@ -433,7 +494,7 @@ def rotate_refresh_token(
             access_expires_at=access_expires_at,
             parent_id=token_id,
         )
-        return {
+        response = {
             "access_token": access_token,
             "refresh_token": successor,
             "refresh_token_expires_at": refresh_expires_at,
@@ -441,6 +502,15 @@ def rotate_refresh_token(
             "expires_in": int((access_expires_at - now).total_seconds()),
             "scope": " ".join(access_scopes),
         }
+        if retry_id_hash:
+            key = _refresh_retry_key(hashlib.sha256(successor.encode("ascii")).digest())
+            _store_refresh_retry(retry_cache, key, {
+                "request_id_hash": retry_id_hash,
+                "requested_scopes": sorted(requested_scopes),
+                "access_expires_at": access_expires_at.timestamp(),
+                "response": response,
+            })
+        return response
 
 
 def get_user_oidc_claims(user_id: str) -> dict[str, object]:

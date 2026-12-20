@@ -3,10 +3,14 @@ import base64
 from collections import Counter
 from dataclasses import replace
 import hashlib
+from http.client import HTTPConnection, RemoteDisconnected
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import secrets
+from threading import Thread
 import time
+from urllib.parse import parse_qsl, urlencode
 
 from joserfc.jwk import ECKey, OctKey
 from psycopg.errors import CheckViolation, NotNullViolation
@@ -23,7 +27,7 @@ from dpop import (
 from test_integration import (
     BILLING_AUDIENCE, DEMO, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form,
     db, digest, introspect, parallel_refresh_responses, proof_key, read_demo_record, refresh,
-    replace_dpop_thumbprints, seed_grant, sign_dpop_proof as sign_proof, sign_orders_proof,
+    replace_dpop_thumbprints, request, seed_grant, sign_dpop_proof as sign_proof, sign_orders_proof,
     sign_token_proof, submit_consent,
 )
 
@@ -269,6 +273,85 @@ def test_dpop_refresh_requires_fresh_proof_from_bound_key(browser, proof_key):
     second_rotation = refresh(successor, 200, proof=sign_token_proof(proof_key))
     assert second_rotation["token_type"] == "DPoP"
     assert second_rotation["refresh_token"] != successor
+
+
+def test_dpop_refresh_retry_recovers_dropped_response(browser, db, proof_key):
+    original = issue_bound_tokens(browser, proof_key)["refresh_token"]
+    retry_id = secrets.token_urlsafe(32)
+    form = {"grant_type": "refresh_token", "client_id": "integration-demo", "refresh_token": original}
+    forwarded = []
+
+    class DropRefreshResponse(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode("ascii")
+            forwarded.append(request(TG + "/token", dict(parse_qsl(body)), {
+                "DPoP": self.headers["DPoP"], "Idempotency-Key": self.headers["Idempotency-Key"],
+            }))
+            self.close_connection = True
+
+    first_proof = sign_token_proof(proof_key)
+    with ThreadingHTTPServer(("127.0.0.1", 0), DropRefreshResponse) as proxy:
+        runner = Thread(target=proxy.serve_forever, daemon=True)
+        runner.start()
+        client = HTTPConnection("127.0.0.1", proxy.server_port, timeout=8)
+        try:
+            client.request("POST", "/token", urlencode(form), {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "DPoP": first_proof, "Idempotency-Key": retry_id,
+            })
+            with pytest.raises(RemoteDisconnected):
+                client.getresponse()
+        finally:
+            client.close()
+            proxy.shutdown()
+            runner.join()
+
+    (first_status, _, first_body), = forwarded
+    assert first_status == 200
+    issued = json.loads(first_body)
+    assert refresh(original, 400, proof=first_proof, retry_id=retry_id)["error"] == "invalid_dpop_proof"
+    recovered = refresh(original, 200, proof=sign_token_proof(proof_key), retry_id=retry_id)
+    assert recovered["access_token"] == issued["access_token"]
+    assert recovered["refresh_token"] == issued["refresh_token"]
+    assert 0 < recovered["expires_in"] <= issued["expires_in"]
+    assert introspect(recovered["access_token"])["active"] is True
+    assert db.execute(
+        """SELECT f.revoked_at, count(child.id)
+           FROM refresh_tokens AS parent
+           JOIN token_families AS f ON f.id = parent.family_id
+           JOIN refresh_tokens AS child ON child.parent_id = parent.id
+           WHERE parent.token_hash = %s
+           GROUP BY f.id""",
+        (digest(original).digest(),),
+    ).fetchone() == (None, 1)
+
+    cache_key = "tg:refresh:retry:" + digest(issued["refresh_token"]).hexdigest()
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        assert 0 < redis.ttl(cache_key) <= 15
+        encrypted = base64.b64decode(redis.get(cache_key))
+        assert issued["refresh_token"].encode("ascii") not in encrypted
+
+    refreshed = refresh(recovered["refresh_token"], 200, proof=sign_token_proof(proof_key))
+    assert refreshed["refresh_token"] != recovered["refresh_token"]
+
+
+@pytest.mark.parametrize("retry_condition", ["different_id", "outside_window"])
+def test_dpop_refresh_reuse_outside_same_attempt_revokes_family(browser, db, proof_key, retry_condition):
+    original = issue_bound_tokens(browser, proof_key)["refresh_token"]
+    retry_id = secrets.token_urlsafe(32)
+    issued = refresh(original, 200, proof=sign_token_proof(proof_key), retry_id=retry_id)
+    if retry_condition == "different_id":
+        retry_id = secrets.token_urlsafe(32)
+    else:
+        db.execute(
+            """UPDATE refresh_tokens
+               SET issued_at = issued_at - interval '1 minute',
+                   consumed_at = consumed_at - interval '1 minute'
+               WHERE token_hash = %s""",
+            (digest(original).digest(),),
+        )
+    assert refresh(original, 400, proof=sign_token_proof(proof_key), retry_id=retry_id)["error"] == "invalid_grant"
+    assert introspect(issued["access_token"]) == {"active": False}
 
 
 def test_concurrent_dpop_refresh_allows_only_one_success(browser, db, proof_key):

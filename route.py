@@ -20,6 +20,7 @@ import dpop
 import oidc
 from migration import apply_migrations
 import psycopg
+from redis import Redis as SyncRedis
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
@@ -37,10 +38,12 @@ AUTHORIZATION_REQUEST_TTL_SECONDS = int(
 )
 AUTHORIZATION_CODE_TTL_SECONDS = int(os.environ.get("AUTHORIZATION_CODE_TTL_SECONDS", "60"))
 TOKEN_ENDPOINT_MAX_BODY_BYTES = 16_384
-PKCE_CHALLENGE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
+BASE64URL_43_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 BASE_DIRECTORY = Path(__file__).resolve().parent
 CONSENT_TEMPLATE = (BASE_DIRECTORY / "templates" / "consent.html").read_text(encoding="utf-8")
-redis = Redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+redis = Redis.from_url(REDIS_URL, decode_responses=True)
+refresh_retry_cache = SyncRedis.from_url(REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
 
 
 @asynccontextmanager
@@ -51,6 +54,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await redis.aclose()
+        refresh_retry_cache.close()
 
 
 app = FastAPI(title="Token Guard", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -137,7 +141,7 @@ async def authorize(request: Request) -> Response:
         scopes = scope_value.split() if scope_value else []
         if len(scopes) != len(set(scopes)) or not set(scopes).issubset(OAUTH_ALLOWED_SCOPES):
             return oidc.authorization_error("invalid_scope", "One or more scopes are not allowed")
-        if not PKCE_CHALLENGE_PATTERN.fullmatch(code_challenge or "") or challenge_method != "S256":
+        if not BASE64URL_43_PATTERN.fullmatch(code_challenge or "") or challenge_method != "S256":
             return oidc.authorization_error("invalid_request", "A valid S256 PKCE challenge is required")
         if any(not item or item not in OAUTH_ALLOWED_RESOURCES for item in resource_values):
             return oidc.authorization_error("invalid_target", "One or more resources are not allowed")
@@ -508,18 +512,22 @@ async def exchange_token(request: Request) -> Response:
             return oidc.oauth_token_error("invalid_request", "Missing refresh_token")
         if len(refresh_token) > 4096:
             return oidc.oauth_token_error("invalid_grant", "Invalid or expired refresh token")
+        retry_ids = request.headers.getlist("idempotency-key")
+        if retry_ids and (len(retry_ids) != 1 or not BASE64URL_43_PATTERN.fullmatch(retry_ids[0])):
+            return oidc.oauth_token_error("invalid_request", "Expected one base64url Idempotency-Key")
         requested_scopes = list(dict.fromkeys(form.get("scope", [""])[0].split()))
         try:
             proof_thumbprint = await oidc.token_proof_thumbprint(redis, proof_headers, request.method)
             refreshed = await asyncio.to_thread(
                 oidc.rotate_refresh_token, client_id, refresh_token, requested_scopes,
                 proof_thumbprint=proof_thumbprint,
+                retry_id=retry_ids[0] if retry_ids else None, retry_cache=refresh_retry_cache,
             )
         except dpop.DPoPProofError:
             return oidc.oauth_token_error("invalid_dpop_proof", "DPoP proof is invalid or already used")
         except oidc.InvalidRefreshScope:
             return oidc.oauth_token_error("invalid_scope", "Requested scope exceeds the original grant")
-        except (psycopg.Error, RedisError):
+        except (psycopg.Error, RedisError, oidc.RefreshRetryUnavailable):
             return oidc.oauth_token_error("server_error", "Token service unavailable", 503)
         if refreshed is None:
             return oidc.oauth_token_error("invalid_grant", "Invalid or expired refresh token")

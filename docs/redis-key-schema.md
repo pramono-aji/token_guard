@@ -155,6 +155,18 @@ Token Guard uses the receiver `token-guard` for both code exchange and refresh,
 so a proof already used for either grant cannot be reused at `/token`.
 The Orders API uses the receiver `orders-api` for protected resource requests.
 
+### Refresh retry response
+
+`tg:refresh:retry:<sha256(successor_refresh_token)>`
+
+TTL: 15 seconds. When a refresh request provides an `Idempotency-Key`, Token
+Guard AES-GCM encrypts the issued response, the hash of the request ID, the
+requested scopes, and the access token expiry. The Redis key is authenticated
+as additional data. A retry can read the response only after PostgreSQL has
+committed the matching successor and verified that the family and successor
+are still active. Token Guard checks the DPoP binding and proof replay before
+looking up the cached response.
+
 ## Completion and expiry
 
 On approval or denial, write the consent decision to PostgreSQL, then delete

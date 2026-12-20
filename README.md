@@ -36,6 +36,15 @@ tokens with `token_type: DPoP`. Refresh requires a fresh proof from the same
 key and returns a new token pair with the same binding. Refresh-token reuse
 revokes the family after Token Guard verifies the key binding.
 
+To recover a lost refresh response, include an `Idempotency-Key` header with
+the base64url encoding of 32 random bytes. Within 15 seconds of rotation, repeat
+the same refresh request and key with a new DPoP proof from the same signing
+key. Token Guard returns the original token pair while its successor remains
+usable. A different request ID, changed scope, or expired grace window follows
+the normal reuse policy. The demo retries once if the token response cannot
+be read. Set `REFRESH_RETRY_ENCRYPTION_KEY_B64` to a separate base64-encoded
+32-byte key shared by Token Guard replicas.
+
 Token Guard requires DPoP for authorization-code exchange, refresh, and Orders
 access. Every token family carries a key thumbprint in PostgreSQL. Start this
 version with a fresh PostgreSQL database and Redis instance.

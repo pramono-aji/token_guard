@@ -19,6 +19,7 @@ def main():
         **os.environ,
         "INTEGRATION_SIGNING_KEY_B64": base64.b64encode(key).decode("ascii"),
         "INTEGRATION_SESSION_KEY_B64": base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
+        "INTEGRATION_REFRESH_RETRY_KEY_B64": base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
     }
     compose = [
         "docker", "compose", "--env-file", os.devnull, "-p", project,

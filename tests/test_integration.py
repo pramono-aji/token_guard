@@ -65,16 +65,20 @@ def introspect(token, client="orders-api", secret="integration-orders-only"):
     return json.loads(body)
 
 
-def refresh_response(token, *, proof=None):
-    headers = {"DPoP": proof} if proof is not None else None
+def refresh_response(token, *, proof=None, retry_id=None):
+    headers = {}
+    if proof is not None:
+        headers["DPoP"] = proof
+    if retry_id is not None:
+        headers["Idempotency-Key"] = retry_id
     status, _, body = request(TG + "/token", {
         "grant_type": "refresh_token", "client_id": "integration-demo", "refresh_token": token,
     }, headers)
     return status, json.loads(body)
 
 
-def refresh(token, status, *, proof=None):
-    actual_status, body = refresh_response(token, proof=proof)
+def refresh(token, status, *, proof=None, retry_id=None):
+    actual_status, body = refresh_response(token, proof=proof, retry_id=retry_id)
     assert actual_status == status, f"/token: expected {status}, got {actual_status}"
     return body
 

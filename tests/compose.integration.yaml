@@ -50,6 +50,7 @@ services:
       GOOGLE_AUTHORIZATION_ENDPOINT: http://oidc-provider:3000/authorize
       DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
       REDIS_URL: redis://redis:6379/0
+      REFRESH_RETRY_ENCRYPTION_KEY_B64: ${INTEGRATION_REFRESH_RETRY_KEY_B64:?Use scripts/run_integration.py}
       OAUTH_CLIENT_ID: integration-demo
       OAUTH_REDIRECT_URI: http://demo-client.integration.test:5000/callback
       OAUTH_ALLOWED_SCOPES: openid profile email orders:read

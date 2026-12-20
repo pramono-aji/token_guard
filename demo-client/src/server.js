@@ -74,14 +74,34 @@ function matches(left, right) {
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-function requestTokens(parameters, privateJwk) {
+function requestTokens(parameters, privateJwk, { retryId, timeoutMs = 10_000 } = {}) {
+  const headers = { Accept: "application/json", DPoP: signDpopProof(privateJwk, "POST", tokenUrl) };
+  if (retryId) headers["Idempotency-Key"] = retryId;
   return fetch(tokenUrl, {
     method: "POST",
-    headers: { Accept: "application/json", DPoP: signDpopProof(privateJwk, "POST", tokenUrl) },
+    headers,
     body: new URLSearchParams(parameters),
     redirect: "error",
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
+}
+
+async function requestRefreshTokens(session) {
+  const retry = { retryId: randomBytes(32).toString("base64url"), timeoutMs: 5_000 };
+  const parameters = {
+    grant_type: "refresh_token", client_id: clientId, refresh_token: session.refreshToken,
+  };
+  async function attempt() {
+    const startedAt = Math.floor(Date.now() / 1000);
+    const upstream = await requestTokens(parameters, session.dpopPrivateJwk, retry);
+    return { startedAt, tokens: upstream.ok ? await upstream.json() : null };
+  }
+  try {
+    return await attempt();
+  } catch {
+    // A dropped response can follow a committed rotation. This attempt gets a new proof.
+    return attempt();
+  }
 }
 
 function isDpopTokenType(type) {
@@ -316,12 +336,9 @@ async function refreshSession(request, response) {
   }
 
   try {
-    const now = Math.floor(Date.now() / 1000);
-    const upstream = await requestTokens({
-      grant_type: "refresh_token", client_id: clientId, refresh_token: session.refreshToken,
-    }, session.dpopPrivateJwk);
-    if (!upstream.ok) throw new Error("Refresh failed");
-    const { access_token, refresh_token, expires_in, refresh_token_expires_at, token_type } = await upstream.json();
+    const { startedAt, tokens } = await requestRefreshTokens(session);
+    if (!tokens) throw new Error("Refresh failed");
+    const { access_token, refresh_token, expires_in, refresh_token_expires_at, token_type } = tokens;
     const currentTime = Math.floor(Date.now() / 1000);
     if (!isDpopTokenType(token_type)
         || typeof access_token !== "string" || !access_token || access_token === session.accessToken
@@ -334,7 +351,7 @@ async function refreshSession(request, response) {
       ...session,
       accessToken: access_token,
       refreshToken: refresh_token,
-      accessExpiresAt: now + expires_in,
+      accessExpiresAt: startedAt + expires_in,
       refreshExpiresAt: refresh_token_expires_at,
     });
     if (!await updateDemoSession(sessionKey, claimed, updated, refresh_token_expires_at)) {
