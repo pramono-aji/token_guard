@@ -75,28 +75,26 @@ function matches(left, right) {
 }
 
 function requestTokens(parameters, privateJwk) {
-  const headers = { Accept: "application/json" };
-  if (privateJwk) headers.DPoP = signDpopProof(privateJwk, "POST", tokenUrl);
   return fetch(tokenUrl, {
     method: "POST",
-    headers,
+    headers: { Accept: "application/json", DPoP: signDpopProof(privateJwk, "POST", tokenUrl) },
     body: new URLSearchParams(parameters),
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   });
 }
 
-function matchesTokenType(type, privateJwk) {
-  return typeof type === "string" && type.toLowerCase() === (privateJwk ? "dpop" : "bearer");
+function isDpopTokenType(type) {
+  return typeof type === "string" && type.toLowerCase() === "dpop";
 }
 
 async function loadOrders({ accessToken, dpopPrivateJwk }) {
   try {
     const headers = {
       Accept: "application/json",
-      Authorization: `${dpopPrivateJwk ? "DPoP" : "Bearer"} ${accessToken}`,
+      Authorization: `DPoP ${accessToken}`,
+      DPoP: signDpopProof(dpopPrivateJwk, "GET", ordersUrl, accessToken),
     };
-    if (dpopPrivateJwk) headers.DPoP = signDpopProof(dpopPrivateJwk, "GET", ordersUrl, accessToken);
     const response = await fetch(ordersUrl, {
       headers,
       redirect: "error",
@@ -226,7 +224,8 @@ function demoSessionKey(request) {
 
 async function loadDemoSession(sessionKey) {
   const sessionJson = sessionKey && await redis.get(sessionKey);
-  return sessionJson ? decryptDemoRecord(sessionKey, JSON.parse(sessionJson)) : null;
+  const session = sessionJson && decryptDemoRecord(sessionKey, JSON.parse(sessionJson));
+  return session?.dpopPrivateJwk ? session : null;
 }
 
 function decryptDemoRecord(redisKey, record) {
@@ -304,7 +303,7 @@ async function refreshSession(request, response) {
 
   const previous = await redis.get(sessionKey);
   const session = previous && decryptDemoRecord(sessionKey, JSON.parse(previous));
-  if (!session) {
+  if (!session?.dpopPrivateJwk) {
     page(response, 401, "Session expired", '<a class="button" href="/login">Sign in again</a>');
     return;
   }
@@ -324,7 +323,7 @@ async function refreshSession(request, response) {
     if (!upstream.ok) throw new Error("Refresh failed");
     const { access_token, refresh_token, expires_in, refresh_token_expires_at, token_type } = await upstream.json();
     const currentTime = Math.floor(Date.now() / 1000);
-    if (!matchesTokenType(token_type, session.dpopPrivateJwk)
+    if (!isDpopTokenType(token_type)
         || typeof access_token !== "string" || !access_token || access_token === session.accessToken
         || typeof refresh_token !== "string" || !refresh_token || refresh_token === session.refreshToken
         || !Number.isSafeInteger(expires_in) || expires_in <= 0
@@ -578,15 +577,15 @@ async function completeAuthorization(request, response, url) {
   let transaction;
   try {
     const record = JSON.parse(transactionJson);
-    // A pre-deployment transaction can finish with its original Bearer grant.
-    transaction = record?.version === 1 ? decryptDemoRecord(transactionKey, record) : record;
+    transaction = decryptDemoRecord(transactionKey, record);
   } catch {
     clearStateCookie(response);
     page(response, 400, "Authorization failed", "The saved OAuth request was invalid.");
     return;
   }
   if (typeof transaction?.state !== "string" || !matches(transaction.state, states[0])
-      || typeof transaction.codeVerifier !== "string" || !transaction.codeVerifier) {
+      || typeof transaction.codeVerifier !== "string" || !transaction.codeVerifier
+      || !transaction.dpopPrivateJwk) {
     clearStateCookie(response);
     page(response, 400, "Authorization failed", "The saved OAuth request was invalid.");
     return;
@@ -626,7 +625,7 @@ async function completeAuthorization(request, response, url) {
       return;
     }
     const { access_token, refresh_token, expires_in, refresh_token_expires_at, id_token, token_type } = tokenResponse;
-    if (!matchesTokenType(token_type, transaction.dpopPrivateJwk)
+    if (!isDpopTokenType(token_type)
         || !access_token || typeof refresh_token !== "string" || !refresh_token
         || !Number.isSafeInteger(expires_in) || expires_in <= 0
         || !Number.isSafeInteger(refresh_token_expires_at)) {

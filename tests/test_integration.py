@@ -1,5 +1,4 @@
 import base64
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -99,6 +98,18 @@ def sign_dpop_proof(key, *, claims=None, headers=None, signer=None):
     )
 
 
+def sign_token_proof(key):
+    return sign_dpop_proof(key, claims={"htu": INTEGRATION_TOKEN_URL})
+
+
+def sign_orders_proof(key, token, **claims):
+    return sign_dpop_proof(key, claims={
+        "htm": "GET", "htu": ORDERS + "/orders",
+        "ath": base64.urlsafe_b64encode(digest(token).digest()).rstrip(b"=").decode("ascii"),
+        **claims,
+    })
+
+
 def read_demo_record(redis, key):
     record = json.loads(redis.get(key))
     assert set(record) == {"version", "iv", "tag", "ciphertext"}
@@ -121,7 +132,12 @@ def db():
         yield connection
 
 
-def seed_grant(db, audience=ORDERS_AUDIENCE, scope="orders:read"):
+@pytest.fixture
+def proof_key():
+    return ECKey.generate_key("P-256")
+
+
+def seed_grant(db, key, audience=ORDERS_AUDIENCE, scope="orders:read"):
     user_id, family_id, refresh_id = uuid4(), uuid4(), uuid4()
     issued = datetime.now(timezone.utc) - timedelta(seconds=1)
     expires = issued + timedelta(minutes=15)
@@ -131,9 +147,9 @@ def seed_grant(db, audience=ORDERS_AUDIENCE, scope="orders:read"):
         db.execute("INSERT INTO users (id) VALUES (%s)", (user_id,))
         db.execute(
             """INSERT INTO token_families
-               (id, user_id, client_id, scopes, resources, created_at, expires_at)
-               VALUES (%s, %s, 'integration-demo', %s, %s, %s, %s)""",
-            (family_id, user_id, [scope], [audience], issued, expires),
+               (id, user_id, client_id, scopes, resources, created_at, expires_at, dpop_jkt)
+               VALUES (%s, %s, 'integration-demo', %s, %s, %s, %s, %s)""",
+            (family_id, user_id, [scope], [audience], issued, expires, key.thumbprint()),
         )
         db.execute(
             """INSERT INTO access_tokens (token_hash, family_id, scopes, audiences, issued_at, expires_at)
@@ -148,9 +164,9 @@ def seed_grant(db, audience=ORDERS_AUDIENCE, scope="orders:read"):
     return user_id, family_id, access, refresh_token
 
 
-def test_refresh_rotation_and_family_revocation(db):
-    _, family, access, old_refresh = seed_grant(db)
-    tokens = refresh(old_refresh, 200)
+def test_refresh_rotation_and_family_revocation(db, proof_key):
+    _, family, access, old_refresh = seed_grant(db, proof_key)
+    tokens = refresh(old_refresh, 200, proof=sign_token_proof(proof_key))
     assert tokens["access_token"] != access
     assert tokens["refresh_token"] != old_refresh
     assert introspect(tokens["access_token"])["active"] is True
@@ -163,13 +179,13 @@ def test_refresh_rotation_and_family_revocation(db):
     ).fetchone()
     assert lineage == (True, True)
 
-    assert refresh(old_refresh, 400)["error"] == "invalid_grant"
+    assert refresh(old_refresh, 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
     assert db.execute("SELECT revoke_reason FROM token_families WHERE id = %s", (family,)).fetchone() == (
         "refresh_token_reuse",
     )
     assert introspect(access) == {"active": False}
     assert introspect(tokens["access_token"]) == {"active": False}
-    assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_grant"
+    assert refresh(tokens["refresh_token"], 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
 
 
 def parallel_refresh_responses(token, proofs):
@@ -184,23 +200,19 @@ def parallel_refresh_responses(token, proofs):
         return list(executor.map(submit_refresh, proofs))
 
 
-def test_concurrent_refresh_allows_only_one_success(db):
-    _, _, _, refresh_token = seed_grant(db)
-    request_count = 100
-    responses = parallel_refresh_responses(refresh_token, [None] * request_count)
-    outcomes = Counter((status, body.get("error")) for status, body in responses)
-    assert outcomes == {(200, None): 1, (400, "invalid_grant"): request_count - 1}
-
-
-def test_resource_servers_are_isolated_by_audience(db):
-    _, _, orders, _ = seed_grant(db)
-    _, _, billing, _ = seed_grant(db, BILLING_AUDIENCE, "billing:read")
+def test_resource_servers_are_isolated_by_audience(db, proof_key):
+    _, _, orders, _ = seed_grant(db, proof_key)
+    _, _, billing, _ = seed_grant(db, proof_key, BILLING_AUDIENCE, "billing:read")
     assert introspect(orders)["aud"] == [ORDERS_AUDIENCE]
     assert introspect(billing, "billing-api", "integration-billing-only")["aud"] == [BILLING_AUDIENCE]
     assert introspect(orders, "billing-api", "integration-billing-only") == {"active": False}
     assert introspect(billing) == {"active": False}
-    call(ORDERS + "/orders", 200, headers={"Authorization": f"Bearer {orders}"})
-    call(ORDERS + "/orders", 401, headers={"Authorization": f"Bearer {billing}"})
+    call(ORDERS + "/orders", 200, headers={
+        "Authorization": f"DPoP {orders}", "DPoP": sign_orders_proof(proof_key, orders),
+    })
+    call(ORDERS + "/orders", 401, headers={
+        "Authorization": f"DPoP {billing}", "DPoP": sign_orders_proof(proof_key, billing),
+    })
 
 
 def assert_cookie_cleared(headers, name):
@@ -212,10 +224,13 @@ def assert_cookie_cleared(headers, name):
     assert cookies[name]["max-age"] == "0"
 
 
-def demo_record(session_key, access, refresh_token):
+def demo_record(session_key, access, refresh_token, proof_key):
     key = base64.b64decode(os.environ["DEMO_SESSION_ENCRYPTION_KEY_B64"])
     iv = secrets.token_bytes(12)
-    plaintext = json.dumps({"accessToken": access, "refreshToken": refresh_token}).encode()
+    plaintext = json.dumps({
+        "accessToken": access, "refreshToken": refresh_token,
+        "dpopPrivateJwk": proof_key.as_dict(private=True),
+    }).encode()
     sealed = AESGCM(key).encrypt(iv, plaintext, session_key.encode())
     return json.dumps({
         "version": 1,
@@ -225,14 +240,14 @@ def demo_record(session_key, access, refresh_token):
     })
 
 
-def test_logout_revokes_family_and_clears_both_sessions(db):
-    user, family, access, refresh_token = seed_grant(db)
+def test_logout_revokes_family_and_clears_both_sessions(db, proof_key):
+    user, family, access, refresh_token = seed_grant(db, proof_key)
     guard_cookie, demo_cookie = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     guard_key = "tg:session:" + digest(guard_cookie).hexdigest()
     demo_key = "tg:demo:session:" + digest(demo_cookie).hexdigest()
     with Redis.from_url(os.environ["REDIS_URL"]) as redis:
         redis.set(guard_key, json.dumps({"user_id": str(user)}), ex=120)
-        redis.set(demo_key, demo_record(demo_key, access, refresh_token), ex=120)
+        redis.set(demo_key, demo_record(demo_key, access, refresh_token, proof_key), ex=120)
 
         demo_headers = {"Cookie": f"tg_demo_session={demo_cookie}"}
         call(DEMO + "/logout/start", 403, headers=demo_headers)
@@ -264,7 +279,7 @@ def test_logout_revokes_family_and_clears_both_sessions(db):
             "logout",
         )
         assert introspect(access) == {"active": False}
-        assert refresh(refresh_token, 400)["error"] == "invalid_grant"
+        assert refresh(refresh_token, 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
         call(TG + "/logout", 400, form, guard_headers)
         call(callback, 400, headers=demo_headers)
 
@@ -360,28 +375,6 @@ def test_sign_in_consent_and_pkce_code_exchange(browser, db):
         {"DPoP": sign_dpop_proof(key, claims=proof_claims)},
     )
     assert json.loads(body)["error"] == "invalid_grant"
-
-
-def test_demo_finishes_preexisting_bearer_sign_in_and_refresh(browser):
-    fields, state = consent_form(browser, dpop_thumbprints=())
-    pending_key = "tg:demo:oauth:" + digest(state).hexdigest()
-    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
-        pending = read_demo_record(redis, pending_key)
-        del pending["dpopPrivateJwk"]
-        redis.set(pending_key, json.dumps(pending), keepttl=True)
-
-    callback, _ = submit_consent(browser, fields, state, "approved")
-    headers, _ = call(callback, 303, opener=browser)
-    assert headers["Location"] == "/result"
-    _, page = call(DEMO + "/result", 200, opener=browser)
-    assert b"ORD-1001" in page
-    intent = re.search(rb'name="intent" value="([A-Za-z0-9_-]{43})"', page)
-    assert intent is not None
-
-    headers, _ = call(DEMO + "/refresh", 303, {"intent": intent[1].decode()}, opener=browser)
-    assert headers["Location"] == "/orders"
-    _, page = call(DEMO + "/orders", 200, opener=browser)
-    assert b"ORD-1001" in page
 
 
 def test_denied_consent_returns_to_demo(browser):

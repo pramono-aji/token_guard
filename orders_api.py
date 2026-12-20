@@ -77,17 +77,16 @@ async def require_orders_scope(request: Request) -> None:
     headers = request.headers.getlist("authorization")
     if not headers:
         raise HTTPException(
-            401, "Bearer access token required",
-            headers={**NO_STORE, "WWW-Authenticate": 'Bearer, DPoP algs="ES256"'},
+            401, "DPoP access token required",
+            headers={**NO_STORE, "WWW-Authenticate": 'DPoP algs="ES256"'},
         )
     parts = headers[0].split()
-    scheme = "DPoP" if parts and parts[0].lower() == "dpop" else "Bearer"
     invalid_token = HTTPException(
         401, "Invalid access token",
-        headers={**NO_STORE, "WWW-Authenticate": f'{scheme} error="invalid_token"'},
+        headers={**NO_STORE, "WWW-Authenticate": 'DPoP error="invalid_token"'},
     )
     if (
-        len(headers) != 1 or len(parts) != 2 or parts[0].lower() != scheme.lower()
+        len(headers) != 1 or len(parts) != 2 or parts[0].lower() != "dpop"
         or len(parts[1]) > 4096
     ):
         raise invalid_token
@@ -97,35 +96,29 @@ async def require_orders_scope(request: Request) -> None:
     audiences = details.get("aud")
     if isinstance(audiences, str):
         audiences = [audiences]
-    if not details["active"] or not isinstance(audiences, list) or AUDIENCE not in audiences:
+    if (
+        not details["active"] or details.get("token_type") != "DPoP"
+        or not isinstance(audiences, list) or AUDIENCE not in audiences
+    ):
         raise invalid_token
 
-    token_type = details.get("token_type")
-    if token_type == "DPoP":
-        if scheme != "DPoP":
-            raise HTTPException(
-                401, "DPoP proof required",
-                headers={**NO_STORE, "WWW-Authenticate": 'DPoP error="invalid_token"'},
-            )
-        confirmation = details.get("cnf")
-        thumbprint = confirmation.get("jkt") if isinstance(confirmation, dict) else None
-        if not isinstance(thumbprint, str) or not dpop.is_thumbprint(thumbprint):
-            raise invalid_token
-        try:
-            proof = dpop.validate_dpop_proof(
-                request.headers.getlist("dpop"), method=request.method, url=ORDERS_API_URL,
-                access_token=token, expected_thumbprint=thumbprint,
-            )
-            await dpop.claim_dpop_proof(redis, proof, receiver="orders-api")
-        except dpop.DPoPProofError:
-            raise HTTPException(
-                401, "Invalid DPoP proof",
-                headers={**NO_STORE, "WWW-Authenticate": 'DPoP error="invalid_dpop_proof"'},
-            ) from None
-        except RedisError:
-            raise HTTPException(503, "Token validation unavailable", headers=NO_STORE) from None
-    elif token_type != "Bearer" or scheme != "Bearer" or "cnf" in details:
+    confirmation = details.get("cnf")
+    thumbprint = confirmation.get("jkt") if isinstance(confirmation, dict) else None
+    if not isinstance(thumbprint, str) or not dpop.is_thumbprint(thumbprint):
         raise invalid_token
+    try:
+        proof = dpop.validate_dpop_proof(
+            request.headers.getlist("dpop"), method=request.method, url=ORDERS_API_URL,
+            access_token=token, expected_thumbprint=thumbprint,
+        )
+        await dpop.claim_dpop_proof(redis, proof, receiver="orders-api")
+    except dpop.DPoPProofError:
+        raise HTTPException(
+            401, "Invalid DPoP proof",
+            headers={**NO_STORE, "WWW-Authenticate": 'DPoP error="invalid_dpop_proof"'},
+        ) from None
+    except RedisError:
+        raise HTTPException(503, "Token validation unavailable", headers=NO_STORE) from None
 
     scope = details.get("scope", "")
     if not isinstance(scope, str) or ORDERS_SCOPE not in scope.split():
@@ -133,7 +126,7 @@ async def require_orders_scope(request: Request) -> None:
             403, "The orders:read scope is required",
             headers={
                 **NO_STORE,
-                "WWW-Authenticate": f'{scheme} error="insufficient_scope", scope="orders:read"',
+                "WWW-Authenticate": 'DPoP error="insufficient_scope", scope="orders:read"',
             },
         )
 

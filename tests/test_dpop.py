@@ -8,7 +8,7 @@ import os
 import secrets
 import time
 from joserfc.jwk import ECKey
-from psycopg.errors import CheckViolation
+from psycopg.errors import CheckViolation, NotNullViolation
 import pytest
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
@@ -20,31 +20,15 @@ from dpop import (
     validate_dpop_proof,
 )
 from test_integration import (
-    BILLING_AUDIENCE, DEMO, INTEGRATION_TOKEN_URL, ORDERS, ORDERS_AUDIENCE, TG, browser,
-    call, consent_form, db, digest, introspect, parallel_refresh_responses, read_demo_record,
-    refresh, replace_dpop_thumbprints, seed_grant, sign_dpop_proof as sign_proof, submit_consent,
+    BILLING_AUDIENCE, DEMO, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form,
+    db, digest, introspect, parallel_refresh_responses, proof_key, read_demo_record, refresh,
+    replace_dpop_thumbprints, seed_grant, sign_dpop_proof as sign_proof, sign_orders_proof,
+    sign_token_proof, submit_consent,
 )
 
 
 TOKEN_URL = "https://guard.example.test/token"
 ORDERS_URL = "https://orders.example.test/orders"
-
-
-@pytest.fixture
-def proof_key():
-    return ECKey.generate_key("P-256")
-
-
-def sign_token_proof(key):
-    return sign_proof(key, claims={"htu": INTEGRATION_TOKEN_URL})
-
-
-def sign_orders_proof(key, token, **claims):
-    return sign_proof(key, claims={
-        "htm": "GET", "htu": ORDERS + "/orders",
-        "ath": base64.urlsafe_b64encode(digest(token).digest()).rstrip(b"=").decode("ascii"),
-        **claims,
-    })
 
 
 def test_dpop_proof_validates_request_and_computes_thumbprint(proof_key):
@@ -138,34 +122,30 @@ def test_dpop_replay_claim_is_atomic_and_scoped_to_receiver(proof_key):
     asyncio.run(exercise_redis())
 
 
-def test_dpop_thumbprint_column_is_nullable_and_validated(db, proof_key):
-    _, family, _, _ = seed_grant(db)
-    select = "SELECT dpop_jkt FROM token_families WHERE id = %s"
+def test_dpop_thumbprint_column_is_required_and_validated(db, proof_key):
+    _, family, _, _ = seed_grant(db, proof_key)
     update = "UPDATE token_families SET dpop_jkt = %s WHERE id = %s"
-    assert db.execute(select, (family,)).fetchone() == (None,)
 
-    thumbprint = proof_key.thumbprint()
-    db.execute(update, (thumbprint, family))
-    assert db.execute(select, (family,)).fetchone() == (thumbprint,)
-
+    with pytest.raises(NotNullViolation):
+        db.execute(update, (None, family))
     with pytest.raises(CheckViolation):
         db.execute(update, ("invalid key thumbprint", family))
 
 
 @pytest.mark.parametrize("thumbprints", [
+    (),
     ("",),
     ("A" * 42 + "B",),
     ("A" * 43, "A" * 43),
 ])
-def test_authorize_rejects_invalid_or_repeated_dpop_jkt(browser, thumbprints):
+def test_authorize_requires_one_valid_dpop_jkt(browser, thumbprints):
     headers, _ = call(DEMO + "/login", 302, opener=browser)
     _, body = call(replace_dpop_thumbprints(headers["Location"], thumbprints), 400, opener=browser)
     assert json.loads(body)["error"] == "invalid_request"
 
 
-def authorization_code_form(browser, *, thumbprint=None):
-    thumbprints = (thumbprint,) if thumbprint is not None else ()
-    fields, state = consent_form(browser, dpop_thumbprints=thumbprints)
+def authorization_code_form(browser, *, thumbprint):
+    fields, state = consent_form(browser, dpop_thumbprints=(thumbprint,))
     _, query = submit_consent(browser, fields, state, "approved")
     with Redis.from_url(os.environ["REDIS_URL"]) as redis:
         pending = read_demo_record(redis, "tg:demo:oauth:" + digest(state).hexdigest())
@@ -180,7 +160,7 @@ def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
     form = authorization_code_form(browser, thumbprint=proof_key.thumbprint())
 
     _, body = call(TG + "/token", 400, form)
-    assert json.loads(body)["error"] == "invalid_grant"
+    assert json.loads(body)["error"] == "invalid_dpop_proof"
 
     wrong_key = ECKey.generate_key("P-256")
     wrong_proof = sign_token_proof(wrong_key)
@@ -214,15 +194,37 @@ def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
     unused_proof = sign_token_proof(proof_key)
     _, body = call(TG + "/token", 400, form, {"DPoP": unused_proof})
     assert json.loads(body)["error"] == "invalid_grant"
-    assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_grant"
+    assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_dpop_proof"
     assert refresh(tokens["refresh_token"], 400, proof=fresh_proof)["error"] == "invalid_dpop_proof"
 
 
-def test_valid_proof_binds_tokens_even_when_code_has_no_dpop_jkt(browser, proof_key):
-    form = authorization_code_form(browser)
-    proof = sign_token_proof(proof_key)
-    _, body = call(TG + "/token", 200, form, {"DPoP": proof})
-    assert json.loads(body)["token_type"] == "DPoP"
+def test_dpop_policy_rejects_preexisting_unbound_authorization_code(browser, proof_key):
+    form = authorization_code_form(browser, thumbprint=proof_key.thumbprint())
+    code_key = "tg:code:" + digest(form["code"]).hexdigest()
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        grant = json.loads(redis.get(code_key))
+        del grant["dpop_jkt"]
+        redis.set(code_key, json.dumps(grant), keepttl=True)
+
+        _, body = call(TG + "/token", 400, form)
+        assert json.loads(body)["error"] == "invalid_dpop_proof"
+        _, body = call(TG + "/token", 400, form, {"DPoP": sign_token_proof(proof_key)})
+        assert json.loads(body)["error"] == "invalid_grant"
+        assert json.loads(redis.get(code_key)) == grant
+
+
+def test_dpop_policy_rejects_approval_of_preexisting_unbound_request(browser):
+    fields, _ = consent_form(browser)
+    request_key = "tg:authz:" + fields["request_id"]
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        pending = json.loads(redis.get(request_key))
+        pending["dpop_jkt"] = None
+        redis.set(request_key, json.dumps(pending), keepttl=True)
+
+    _, body = call(TG + "/consent", 400, {**fields, "decision": "approved"}, opener=browser)
+    result = json.loads(body)
+    assert result["error"] == "invalid_request"
+    assert "DPoP is required" in result["error_description"]
 
 
 def issue_bound_tokens(browser, key):
@@ -234,7 +236,7 @@ def issue_bound_tokens(browser, key):
 def test_dpop_refresh_requires_fresh_proof_from_bound_key(browser, proof_key):
     original = issue_bound_tokens(browser, proof_key)["refresh_token"]
     wrong_key = ECKey.generate_key("P-256")
-    assert refresh(original, 400)["error"] == "invalid_grant"
+    assert refresh(original, 400)["error"] == "invalid_dpop_proof"
     assert refresh(original, 400, proof=sign_token_proof(wrong_key))["error"] == "invalid_grant"
 
     proof = sign_token_proof(proof_key)
@@ -327,22 +329,10 @@ def test_dpop_orders_rejects_bearer_scheme_and_invalid_proofs(browser, proof_key
     call(ORDERS + "/orders", 200, headers={**headers, "DPoP": sign_orders_proof(proof_key, token)})
 
 
-def test_orders_does_not_treat_bearer_token_as_dpop(db, proof_key):
-    _, _, token, _ = seed_grant(db)
-    details = introspect(token)
-    assert details["token_type"] == "Bearer"
-    assert "cnf" not in details
-    headers = {"Authorization": f"DPoP {token}", "DPoP": sign_orders_proof(proof_key, token)}
-    rejected, _ = call(ORDERS + "/orders", 401, headers=headers)
-    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
-    call(ORDERS + "/orders", 200, headers={"Authorization": f"Bearer {token}"})
-
-
 @pytest.mark.parametrize(("expire_access_token", "expected_status"), [(False, 403), (True, 401)])
 def test_dpop_orders_enforces_scope_and_expiry(db, proof_key, expire_access_token, expected_status):
     scope = "orders:read" if expire_access_token else "profile"
-    _, family, token, _ = seed_grant(db, scope=scope)
-    db.execute("UPDATE token_families SET dpop_jkt = %s WHERE id = %s", (proof_key.thumbprint(), family))
+    _, family, token, _ = seed_grant(db, proof_key, scope=scope)
     if expire_access_token:
         db.execute(
             """UPDATE access_tokens SET expires_at = issued_at + interval '1 microsecond'
@@ -355,14 +345,12 @@ def test_dpop_orders_enforces_scope_and_expiry(db, proof_key, expire_access_toke
 
 
 def test_introspection_requires_audience_match_and_dpop_capable_resource_server(db, proof_key):
-    _, family, token, _ = seed_grant(db, audience=BILLING_AUDIENCE)
-    db.execute("UPDATE token_families SET dpop_jkt = %s WHERE id = %s", (proof_key.thumbprint(), family))
-    assert introspect(token, "billing-api", "integration-billing-only") == {"active": False}
+    _, _, token, _ = seed_grant(db, proof_key, audience="https://inventory.example.test")
+    assert introspect(token, "inventory-api", "integration-inventory-only") == {"active": False}
 
-    _, family, token, _ = seed_grant(db, audience="https://inventory.example.test")
-    db.execute("UPDATE token_families SET dpop_jkt = %s WHERE id = %s", (proof_key.thumbprint(), family))
+    _, _, token, _ = seed_grant(db, proof_key, audience=BILLING_AUDIENCE)
     assert introspect(token) == {"active": False}
-    details = introspect(token, "inventory-api", "integration-inventory-only")
+    details = introspect(token, "billing-api", "integration-billing-only")
     assert details["active"] is True
     assert details["token_type"] == "DPoP"
     assert details["cnf"] == {"jkt": proof_key.thumbprint()}

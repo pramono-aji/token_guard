@@ -36,11 +36,14 @@ tokens with `token_type: DPoP`. Refresh requires a fresh proof from the same
 key and returns a new token pair with the same binding. Refresh-token reuse
 revokes the family after Token Guard verifies the key binding.
 
+Token Guard requires DPoP for authorization-code exchange, refresh, and Orders
+access. Every token family carries a key thumbprint in PostgreSQL. Start this
+version with a fresh PostgreSQL database and Redis instance.
+
 New demo sign-ins generate a DPoP key on the backend. The backend signs code
 exchange, refresh, and Orders requests with that key. Redis holds the encrypted
 key during sign-in and then with the encrypted demo session. Sign-out removes
-the session and its key. Existing demo sessions can finish using their
-original Bearer tokens.
+the session and its key.
 
 ### Sign out
 
@@ -59,8 +62,8 @@ cases with `python3 scripts/api_smoke.py --help`.
 
 The runner uses Python and psycopg inside the Token Guard container. It creates
 disposable rows in the local Compose PostgreSQL database and removes them after
-each case. The checks cover health, Orders authorization, introspection, and
-refresh rotation. They can run without Google sign-in.
+each case. The checks cover health, DPoP Orders authorization, introspection,
+and refresh rotation. They can run without Google sign-in.
 
 ### API integration tests
 

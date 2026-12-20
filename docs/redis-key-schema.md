@@ -49,7 +49,7 @@ TTL: 10 minutes.
   "client_state": "opaque-client-state",
   "code_challenge": "base64url-sha256-challenge",
   "code_challenge_method": "S256",
-  "dpop_jkt": "optional-base64url-jwk-thumbprint",
+  "dpop_jkt": "base64url-jwk-thumbprint",
   "requested_scopes": ["orders:read"],
   "requested_resources": ["https://api.example.test/orders"],
   "nonce": "client-oidc-nonce-or-null",
@@ -109,7 +109,7 @@ redirect URI; do not log it.
   "user_id": "application-generated-user-uuid",
   "code_challenge": "base64url-sha256-challenge",
   "code_challenge_method": "S256",
-  "dpop_jkt": "optional-base64url-jwk-thumbprint",
+  "dpop_jkt": "base64url-jwk-thumbprint",
   "granted_scopes": ["orders:read"],
   "granted_resources": ["https://api.example.test/orders"],
   "nonce": "client-oidc-nonce-or-null",
@@ -118,7 +118,7 @@ redirect URI; do not log it.
 ```
 
 At `/token`, check the client, exact redirect URI, PKCE verifier, expiry, and
-any stored DPoP thumbprint. A Redis Lua script checks the code against the
+required DPoP thumbprint. A Redis Lua script checks the code against the
 validated proof's thumbprint and deletes the code only if all checks pass.
 Concurrent redemptions cannot both succeed.
 A missing key (including after successful deletion) is rejected as an invalid

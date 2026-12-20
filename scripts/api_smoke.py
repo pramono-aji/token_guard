@@ -45,10 +45,12 @@ def check(condition, message):
         raise CheckFailed(message)
 
 
-def request(url, expected_status, *, authorization=None, form=None, decode=True):
+def request(url, expected_status, *, authorization=None, proof=None, form=None, decode=True):
     headers = {"Accept": "application/json"}
     if authorization:
         headers["Authorization"] = authorization
+    if proof:
+        headers["DPoP"] = proof
     data = None
     if form is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
@@ -73,8 +75,24 @@ def token_hash(token):
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
+def sign_proof(key, method, url, access_token=None):
+    from joserfc import jwt
+
+    target = urlsplit(url)._replace(query="", fragment="").geturl()
+    claims = {
+        "jti": secrets.token_urlsafe(16), "htm": method, "htu": target,
+        "iat": int(datetime.now(timezone.utc).timestamp()),
+    }
+    if access_token is not None:
+        claims["ath"] = base64.urlsafe_b64encode(token_hash(access_token)).rstrip(b"=").decode("ascii")
+    return jwt.encode(
+        {"typ": "dpop+jwt", "alg": "ES256", "jwk": key.as_dict(private=False)},
+        claims, key,
+    )
+
+
 @contextmanager
-def fixture(case, client_id, audience):
+def fixture(case, client_id, audience, thumbprint):
     import psycopg
 
     database_url = os.environ.get("DATABASE_URL", "")
@@ -96,10 +114,10 @@ def fixture(case, client_id, audience):
         db.execute("INSERT INTO users (id, name) VALUES (%s, %s)", (user_id, "API smoke fixture"))
         db.execute(
             """INSERT INTO token_families
-               (id, user_id, client_id, scopes, resources, created_at, expires_at, revoked_at, revoke_reason)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+               (id, user_id, client_id, scopes, resources, created_at, expires_at, revoked_at, revoke_reason, dpop_jkt)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (family_id, user_id, client_id, scopes, audiences, issued, expires,
-             now if revoked else None, "smoke_fixture" if revoked else None),
+             now if revoked else None, "smoke_fixture" if revoked else None, thumbprint),
         )
         db.execute(
             """INSERT INTO access_tokens (token_hash, family_id, scopes, audiences, issued_at, expires_at)
@@ -122,15 +140,16 @@ def fixture(case, client_id, audience):
             db.execute("DELETE FROM users WHERE id = %s", (user_id,))
 
 
-def orders(token, expected_status, expected_error=None):
+def orders(token, expected_status, expected_error=None, *, key=None):
+    proof_url = os.environ.get("ORDERS_API_URL") or ORDERS + "/orders"
     payload = request(
-        ORDERS + "/orders", expected_status, authorization=f"Bearer {token}" if token else None,
+        ORDERS + "/orders", expected_status, authorization=f"DPoP {token}" if token else None,
+        proof=sign_proof(key, "GET", proof_url, token) if token else None,
     )
     if expected_status == 200:
         result = payload.get("orders")
         check(isinstance(result, list) and len(result) == 3, "expected three mock orders")
     elif expected_error:
-        # Orders exposes Bearer errors in WWW-Authenticate and a detail body.
         check(payload.get("detail") == expected_error, "unexpected Orders error detail")
 
 
@@ -142,9 +161,11 @@ def introspect(token, secret, expected_status=200):
     )
 
 
-def refresh(token, client_id, expected_status):
+def refresh(token, client_id, expected_status, key):
+    issuer = os.environ.get("TOKEN_GUARD_ISSUER") or "http://localhost:3000"
+    proof_url = os.environ.get("DPOP_TOKEN_ENDPOINT_URL") or issuer.rstrip("/") + "/token"
     return request(
-        TOKEN_GUARD + "/token", expected_status,
+        TOKEN_GUARD + "/token", expected_status, proof=sign_proof(key, "POST", proof_url),
         form={"grant_type": "refresh_token", "client_id": client_id, "refresh_token": token},
     )
 
@@ -158,12 +179,15 @@ def run_case(case):
                 raise CheckFailed(f"{service}: {error}") from None
         return
     if case == "orders-no-token":
-        orders(None, 401, "Bearer access token required")
+        orders(None, 401, "DPoP access token required")
         return
 
+    from joserfc.jwk import ECKey
+
+    proof_key = ECKey.generate_key("P-256")
     unknown = "tg_at_" + secrets.token_urlsafe(32)
     if case == "orders-invalid-token":
-        orders(unknown, 401, "Invalid access token")
+        orders(unknown, 401, "Invalid access token", key=proof_key)
         return
     if case == "introspect-bad-credentials":
         result = introspect(unknown, secrets.token_urlsafe(32), 401)
@@ -178,28 +202,31 @@ def run_case(case):
         check(introspect(unknown, secret) == {"active": False}, "expected only active: false")
         return
 
-    with fixture(case, client_id, audience) as (access_token, refresh_token):
+    thumbprint = proof_key.thumbprint()
+    with fixture(case, client_id, audience, thumbprint) as (access_token, refresh_token):
         if case == "orders-valid":
-            orders(access_token, 200)
+            orders(access_token, 200, key=proof_key)
         elif case == "orders-missing-scope":
-            orders(access_token, 403, "The orders:read scope is required")
+            orders(access_token, 403, "The orders:read scope is required", key=proof_key)
         elif case == "introspect-active":
             details = introspect(access_token, secret)
             check(details.get("active") is True, "expected active: true")
             check(details.get("aud") == [audience], "unexpected token audience")
             check(details.get("scope") == "orders:read", "unexpected token scope")
+            check(details.get("token_type") == "DPoP" and details.get("cnf") == {"jkt": thumbprint},
+                  "unexpected DPoP binding")
         elif case.startswith("introspect-"):
             check(introspect(access_token, secret) == {"active": False}, "expected only active: false")
         elif case == "refresh-rotate":
-            result = refresh(refresh_token, client_id, 200)
+            result = refresh(refresh_token, client_id, 200, proof_key)
             new_access, new_refresh = result.get("access_token"), result.get("refresh_token")
             check(isinstance(new_access, str) and new_access.startswith("tg_at_")
                   and new_access != access_token, "expected a new opaque access token")
             check(isinstance(new_refresh, str) and new_refresh.startswith("tg_rt_")
                   and new_refresh != refresh_token, "expected a new refresh token")
-            orders(new_access, 200)
+            orders(new_access, 200, key=proof_key)
         else:
-            result = refresh(refresh_token, client_id, 400)
+            result = refresh(refresh_token, client_id, 400, proof_key)
             check(result.get("error") == "invalid_grant", "expected invalid_grant")
 
 

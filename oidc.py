@@ -123,6 +123,8 @@ def authenticate_resource_server(authorization: str) -> ResourceServer | None:
 
 
 def introspect_access_token(token: str, resource_server: ResourceServer) -> dict[str, object]:
+    if not resource_server.dpop_enabled:
+        return {"active": False}
     token_hash = hashlib.sha256(token.encode("utf-8")).digest()
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
         row = connection.execute(
@@ -136,25 +138,23 @@ def introspect_access_token(token: str, resource_server: ResourceServer) -> dict
               AND a.expires_at > statement_timestamp()
               AND f.expires_at > statement_timestamp()
               AND f.revoked_at IS NULL
-              AND (f.dpop_jkt IS NULL OR %s)
+              AND f.dpop_jkt IS NOT NULL
             """,
-            (token_hash, resource_server.audience, resource_server.dpop_enabled),
+            (token_hash, resource_server.audience),
         ).fetchone()
     if row is None:
         return {"active": False}
     user_id, client_id, scopes, audiences, expires_at, dpop_jkt = row
-    details: dict[str, object] = {
+    return {
         "active": True,
         "sub": str(user_id),
         "client_id": client_id,
         "scope": " ".join(scopes),
         "aud": audiences,
         "exp": int(expires_at.timestamp()),
-        "token_type": "DPoP" if dpop_jkt is not None else "Bearer",
+        "token_type": "DPoP",
+        "cnf": {"jkt": dpop_jkt},
     }
-    if dpop_jkt is not None:
-        details["cnf"] = {"jkt": dpop_jkt}
-    return details
 
 
 def revoke_logout_family(refresh_hash: bytes, client_id: str, user_id: str | None) -> bool:
@@ -210,9 +210,7 @@ def oauth_token_error(error: str, description: str, status_code: int = 400) -> J
 
 async def token_proof_thumbprint(
     redis: Redis, proof_headers: list[str], method: str,
-) -> str | None:
-    if not proof_headers:
-        return None
+) -> str:
     proof = dpop.validate_dpop_proof(proof_headers, method=method, url=DPOP_TOKEN_ENDPOINT_URL)
     await dpop.claim_dpop_proof(redis, proof, receiver="token-guard")
     return proof.thumbprint
@@ -220,7 +218,7 @@ async def token_proof_thumbprint(
 
 async def consume_authorization_code(
     redis: Redis, code: str, client_id: str, redirect_uri: str, code_verifier: str,
-    *, proof_thumbprint: str | None = None,
+    *, proof_thumbprint: str,
 ) -> dict[str, object] | None:
     """Verify code bindings and PKCE, consuming the code atomically on success."""
     if not code or any(
@@ -245,14 +243,14 @@ async def consume_authorization_code(
     if not ok or type(payload) ~= 'table' then return false end
     if payload.client_id ~= ARGV[1] or payload.redirect_uri ~= ARGV[2]
        or payload.code_challenge ~= ARGV[3]
-       or payload.code_challenge_method ~= 'S256' then return false end
-    local dpop_jkt = payload.dpop_jkt
-    if dpop_jkt ~= nil and dpop_jkt ~= cjson.null
-       and dpop_jkt ~= ARGV[4] then return false end
+       or payload.code_challenge_method ~= 'S256'
+       or payload.dpop_jkt ~= ARGV[4] then return false end
     redis.call('DEL', KEYS[1])
     return value
     """
-    value = await redis.eval(script, 1, key, client_id, redirect_uri, challenge, proof_thumbprint or "")
+    value = await redis.eval(
+        script, 1, key, client_id, redirect_uri, challenge, proof_thumbprint,
+    )
     if not value:
         return None
     try:
@@ -298,7 +296,7 @@ def store_initial_token_grant(
     audiences: list[str],
     issued_at: int,
     access_expires_at: int,
-    dpop_jkt: str | None = None,
+    dpop_jkt: str,
 ) -> tuple[str, str, int]:
     family_id = uuid4()
     created_at = datetime.fromtimestamp(issued_at, timezone.utc)
@@ -366,7 +364,7 @@ class InvalidRefreshScope(ValueError):
 
 def rotate_refresh_token(
     client_id: str, refresh_token: str, requested_scopes: list[str],
-    *, proof_thumbprint: str | None = None,
+    *, proof_thumbprint: str,
 ) -> dict[str, object] | None:
     token_hash = hashlib.sha256(refresh_token.encode("utf-8")).digest()
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
@@ -439,7 +437,7 @@ def rotate_refresh_token(
             "access_token": access_token,
             "refresh_token": successor,
             "refresh_token_expires_at": refresh_expires_at,
-            "token_type": "DPoP" if dpop_jkt else "Bearer",
+            "token_type": "DPoP",
             "expires_in": int((access_expires_at - now).total_seconds()),
             "scope": " ".join(access_scopes),
         }

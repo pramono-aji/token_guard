@@ -86,6 +86,8 @@ async def authorize(request: Request) -> Response:
             return oidc.authorization_error("invalid_request", "Invalid authorization transaction")
         if not isinstance(pending, dict):
             return oidc.authorization_error("invalid_request", "Invalid authorization transaction")
+        if not dpop.is_thumbprint(pending.get("dpop_jkt")):
+            return oidc.authorization_error("invalid_request", "DPoP is required. Start a new sign-in.")
     else:
         allowed_parameters = {
             "client_id",
@@ -119,7 +121,7 @@ async def authorize(request: Request) -> Response:
             code_challenge = one("code_challenge")
             challenge_method = one("code_challenge_method")
             nonce = one("nonce", required=False)
-            dpop_jkt = one("dpop_jkt", required=False)
+            dpop_jkt = one("dpop_jkt")
             resource_values = request.query_params.getlist("resource")
         except ValueError as error:
             return oidc.authorization_error("invalid_request", f"Missing or repeated {error.args[0]}")
@@ -141,7 +143,7 @@ async def authorize(request: Request) -> Response:
             return oidc.authorization_error("invalid_target", "One or more resources are not allowed")
         if nonce is not None and len(nonce) > 512:
             return oidc.authorization_error("invalid_request", "Invalid nonce")
-        if dpop_jkt is not None and not dpop.is_thumbprint(dpop_jkt):
+        if not dpop.is_thumbprint(dpop_jkt):
             return oidc.authorization_error("invalid_request", "Invalid dpop_jkt")
 
         request_id = secrets.token_urlsafe(32)
@@ -363,6 +365,8 @@ async def submit_consent(request: Request) -> Response:
         return oidc.authorization_error("server_error", "Consent service unavailable", 503)
     if not user_id or pending.get("user_id") != user_id or csrf_user_id != user_id:
         return oidc.authorization_error("invalid_request", "Consent validation failed", 403)
+    if decision == "approved" and not dpop.is_thumbprint(pending.get("dpop_jkt")):
+        return oidc.authorization_error("invalid_request", "DPoP is required. Start a new sign-in.")
 
     try:
         submission_locked = await redis.set(
@@ -496,6 +500,8 @@ async def exchange_token(request: Request) -> Response:
         return oidc.oauth_token_error("invalid_client", "Unknown client_id", 401)
 
     proof_headers = request.headers.getlist("dpop")
+    if not proof_headers:
+        return oidc.oauth_token_error("invalid_dpop_proof", "DPoP proof is required")
     if grant_type == "refresh_token":
         refresh_token = form.get("refresh_token", [""])[0]
         if not refresh_token:
@@ -533,11 +539,11 @@ async def exchange_token(request: Request) -> Response:
         return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
     if redirect_uri != OAUTH_REDIRECT_URI:
         return oidc.oauth_token_error("invalid_grant", "redirect_uri does not match")
-
     try:
         proof_thumbprint = await oidc.token_proof_thumbprint(redis, proof_headers, request.method)
         grant = await oidc.consume_authorization_code(
-            redis, code, client_id, redirect_uri, code_verifier, proof_thumbprint=proof_thumbprint,
+            redis, code, client_id, redirect_uri, code_verifier,
+            proof_thumbprint=proof_thumbprint,
         )
     except dpop.DPoPProofError:
         return oidc.oauth_token_error("invalid_dpop_proof", "DPoP proof is invalid or already used")
@@ -567,7 +573,7 @@ async def exchange_token(request: Request) -> Response:
     access_expires = now + access_ttl
     try:
         response_body: dict[str, object] = {
-            "token_type": "DPoP" if proof_thumbprint else "Bearer",
+            "token_type": "DPoP",
             "expires_in": access_ttl,
             "scope": " ".join(granted_scopes),
         }

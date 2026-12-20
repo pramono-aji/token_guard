@@ -35,8 +35,8 @@ class DPoPProof:
     expires_at: float
 
 
-def is_thumbprint(value: str) -> bool:
-    return _BASE64URL_32_BYTES.fullmatch(value) is not None
+def is_thumbprint(value: object) -> bool:
+    return isinstance(value, str) and _BASE64URL_32_BYTES.fullmatch(value) is not None
 
 
 def _public_key(signature: CompactSignature) -> ECKey:
