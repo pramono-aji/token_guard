@@ -116,6 +116,11 @@ The separate `orders-api` service serves `GET /orders` on the Compose network.
 It calls Token Guard's `POST /introspect` for each access token and requires
 `orders:read` before serving mock orders. The demo requests `ORDERS_API_AUDIENCE`
 as its OAuth resource and shows the orders after sign-in.
+Orders and the separate `billing-api` service use `ResourceAuthorizer` from
+`resource_auth.py` for introspection, DPoP validation, replay and nonce checks.
+Billing serves mock `GET /invoices` data with the `billing:read` scope. Each
+service configures its own client ID, secret, audience, endpoint URL, and Redis
+nonce namespace. The demo continues to call Orders.
 
 For a bound token, send `Authorization: DPoP <access_token>` and a fresh signed
 `DPoP` proof for `GET` at the configured `ORDERS_API_URL`. Orders checks the
@@ -137,7 +142,7 @@ the Token Guard container. Each entry needs a unique client ID, its own
 random secret, and a unique audience.
 
 ```dotenv
-RESOURCE_SERVERS_JSON='[{"client_id":"billing-api","secret":"replace-with-a-random-secret","audience":"https://billing-api.example.test"}]'
+RESOURCE_SERVERS_JSON='[{"client_id":"billing-api","secret":"replace-with-a-random-secret","audience":"https://billing-api.example.test","dpop_enabled":true}]'
 ```
 
 Pass the matching credentials to the new API. Add its audience to

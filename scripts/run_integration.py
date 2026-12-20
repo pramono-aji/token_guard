@@ -32,7 +32,7 @@ def main():
     cleanup = 0
     try:
         status = run("up", "--build", "-d", "--wait", "--wait-timeout", "90",
-                     "token-guard", "orders-api", "demo-client")
+                     "token-guard", "orders-api", "billing-api", "demo-client")
         if status == 0:
             status = run("run", "--build", "--rm", "--no-deps", "-T", "pytest",
                          "python", "-m", "pytest", "-q", *sys.argv[1:])

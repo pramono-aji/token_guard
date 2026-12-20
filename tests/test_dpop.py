@@ -25,9 +25,9 @@ from dpop import (
     validate_dpop_proof,
 )
 from test_integration import (
-    BILLING_AUDIENCE, DEMO, INTEGRATION_TOKEN_URL, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form,
+    BILLING, BILLING_AUDIENCE, DEMO, INTEGRATION_TOKEN_URL, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form,
     db, digest, introspect, orders_nonce, parallel_refresh_responses, proof_key, read_demo_record, refresh,
-    replace_dpop_thumbprints, request, seed_grant, sign_dpop_proof as sign_proof, sign_orders_proof,
+    replace_dpop_thumbprints, request, seed_grant, sign_billing_proof, sign_dpop_proof as sign_proof, sign_orders_proof,
     sign_token_proof, submit_consent, token_nonce,
 )
 
@@ -482,6 +482,66 @@ def test_orders_nonce_challenges_missing_expired_and_other_server_nonces(db, pro
         **authorization, "DPoP": sign_orders_proof(proof_key, token, nonce=current),
     })
     assert json.loads(body)["orders"][0]["id"] == "ORD-1001"
+
+
+def test_billing_api_isolates_audience_scope_nonce_and_replay(db, proof_key):
+    _, _, orders_token, _ = seed_grant(db, proof_key)
+    _, _, billing_token, _ = seed_grant(db, proof_key, BILLING_AUDIENCE, "billing:read")
+    assert introspect(billing_token, "billing-api", "integration-billing-only")["active"] is True
+    assert introspect(orders_token, "billing-api", "integration-billing-only") == {"active": False}
+
+    billing_headers = {"Authorization": f"DPoP {billing_token}"}
+    rejected, _ = call(BILLING + "/invoices", 401, headers={
+        **billing_headers, "DPoP": sign_billing_proof(proof_key, billing_token),
+    })
+    assert rejected["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+    billing_nonce = rejected["DPoP-Nonce"]
+    billing_nonce_key = "tg:dpop:nonce:billing-api:" + digest(billing_nonce).hexdigest()
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        assert redis.get(billing_nonce_key).decode() == proof_key.thumbprint()
+        assert not redis.exists("tg:dpop:nonce:orders-api:" + digest(billing_nonce).hexdigest())
+
+    orders_nonce_value = orders_nonce(proof_key, orders_token)
+    rejected, _ = call(BILLING + "/invoices", 401, headers={
+        **billing_headers, "DPoP": sign_billing_proof(proof_key, billing_token, nonce=orders_nonce_value),
+    })
+    assert rejected["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+    rejected, _ = call(ORDERS + "/orders", 401, headers={
+        "Authorization": f"DPoP {orders_token}",
+        "DPoP": sign_orders_proof(proof_key, orders_token, nonce=billing_nonce),
+    })
+    assert rejected["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+
+    proof = sign_billing_proof(proof_key, billing_token, nonce=billing_nonce)
+    _, body = call(BILLING + "/invoices", 200, headers={**billing_headers, "DPoP": proof})
+    assert json.loads(body)["invoices"][0]["id"] == "INV-1001"
+    rejected, _ = call(BILLING + "/invoices", 401, headers={**billing_headers, "DPoP": proof})
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_dpop_proof"'
+
+    rejected, _ = call(BILLING + "/invoices", 401, headers={
+        "Authorization": f"DPoP {orders_token}",
+        "DPoP": sign_billing_proof(proof_key, orders_token, nonce=billing_nonce),
+    })
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
+    rejected, _ = call(ORDERS + "/orders", 401, headers={
+        "Authorization": f"DPoP {billing_token}",
+        "DPoP": sign_orders_proof(proof_key, billing_token, nonce=orders_nonce_value),
+    })
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
+
+    _, _, limited_token, _ = seed_grant(db, proof_key, BILLING_AUDIENCE, "profile")
+    rejected, _ = call(BILLING + "/invoices", 403, headers={
+        "Authorization": f"DPoP {limited_token}",
+        "DPoP": sign_billing_proof(proof_key, limited_token, nonce=billing_nonce),
+    })
+    assert rejected["WWW-Authenticate"] == 'DPoP error="insufficient_scope", scope="billing:read"'
+
+    rejected, _ = call(BILLING + "/invoices", 401, headers={
+        **billing_headers,
+        "DPoP": sign_billing_proof(ECKey.generate_key("P-256"), billing_token, nonce=billing_nonce),
+    })
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_dpop_proof"'
+    assert introspect(billing_token, "billing-api", "integration-billing-only")["active"] is True
 
 
 def test_dpop_orders_accepts_fresh_proofs_until_family_revocation(browser, proof_key):

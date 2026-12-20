@@ -53,8 +53,8 @@ services:
       REFRESH_RETRY_ENCRYPTION_KEY_B64: ${INTEGRATION_REFRESH_RETRY_KEY_B64:?Use scripts/run_integration.py}
       OAUTH_CLIENT_ID: integration-demo
       OAUTH_REDIRECT_URI: http://demo-client.integration.test:5000/callback
-      OAUTH_ALLOWED_SCOPES: openid profile email orders:read
-      OAUTH_ALLOWED_RESOURCES: https://orders.example.test
+      OAUTH_ALLOWED_SCOPES: openid profile email orders:read billing:read
+      OAUTH_ALLOWED_RESOURCES: https://orders.example.test https://billing.example.test
       TOKEN_GUARD_PRIVATE_KEY_B64: ${INTEGRATION_SIGNING_KEY_B64:?Use scripts/run_integration.py}
       TOKEN_GUARD_KEY_ID: integration-key
       TOKEN_GUARD_ISSUER: http://token-guard:3000
@@ -87,6 +87,22 @@ services:
       ORDERS_API_AUDIENCE: https://orders.example.test
       ORDERS_INTROSPECTION_SECRET: integration-orders-only
       ORDERS_API_URL: http://orders-api:3000/orders
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      token-guard:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
+
+  billing-api:
+    <<: *app
+    command: ["uvicorn", "billing_api:app", "--host", "0.0.0.0", "--port", "3000"]
+    environment:
+      TOKEN_GUARD_INTROSPECTION_URL: http://token-guard:3000/introspect
+      BILLING_API_AUDIENCE: https://billing.example.test
+      BILLING_INTROSPECTION_SECRET: integration-billing-only
+      BILLING_API_URL: http://billing-api:3000/invoices
       REDIS_URL: redis://redis:6379/0
     depends_on:
       token-guard:

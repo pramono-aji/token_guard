@@ -26,6 +26,7 @@ TG = "http://token-guard.integration.test:3000"
 INTEGRATION_TOKEN_URL = "http://token-guard:3000/token"
 DEMO = "http://demo-client.integration.test:5000"
 ORDERS = "http://orders-api:3000"
+BILLING = "http://billing-api:3000"
 ORDERS_AUDIENCE = "https://orders.example.test"
 BILLING_AUDIENCE = "https://billing.example.test"
 
@@ -118,6 +119,14 @@ def sign_token_proof(key, *, nonce=None):
 def sign_orders_proof(key, token, **claims):
     return sign_dpop_proof(key, claims={
         "htm": "GET", "htu": ORDERS + "/orders",
+        "ath": base64.urlsafe_b64encode(digest(token).digest()).rstrip(b"=").decode("ascii"),
+        **claims,
+    })
+
+
+def sign_billing_proof(key, token, **claims):
+    return sign_dpop_proof(key, claims={
+        "htm": "GET", "htu": BILLING + "/invoices",
         "ath": base64.urlsafe_b64encode(digest(token).digest()).rstrip(b"=").decode("ascii"),
         **claims,
     })

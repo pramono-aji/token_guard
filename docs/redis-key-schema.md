@@ -154,6 +154,7 @@ seconds of future clock tolerance. Redis errors prevent reservation.
 Token Guard uses the receiver `token-guard` for both code exchange and refresh,
 so a proof already used for either grant cannot be reused at `/token`.
 The Orders API uses the receiver `orders-api` for protected resource requests.
+The Billing API uses `billing-api` for its separate proof replay namespace.
 
 ### Token endpoint DPoP nonce
 
@@ -174,6 +175,8 @@ API challenges a valid proof with a missing, expired, or mismatched nonce using
 `401`, `WWW-Authenticate: DPoP error="use_dpop_nonce"`, and `DPoP-Nonce`.
 Token Guard token-endpoint nonces do not work at Orders. Orders checks its nonce
 before reserving the proof identifier; a fresh proof must accompany the retry.
+The Billing API uses the same format under `tg:dpop:nonce:billing-api:`; nonces
+from one resource server cannot be used at the other.
 
 ### Refresh retry response
 

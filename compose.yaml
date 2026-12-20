@@ -73,6 +73,27 @@ services:
       retries: 5
     restart: unless-stopped
 
+  billing-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uvicorn", "billing_api:app", "--host", "0.0.0.0", "--port", "3000"]
+    environment:
+      TOKEN_GUARD_INTROSPECTION_URL: ${TOKEN_GUARD_INTROSPECTION_URL:-http://token-guard:3000/introspect}
+      BILLING_INTROSPECTION_SECRET: ${BILLING_INTROSPECTION_SECRET:-}
+      BILLING_API_AUDIENCE: ${BILLING_API_AUDIENCE:-}
+      BILLING_API_URL: ${BILLING_API_URL:-http://billing-api:3000/invoices}
+      REDIS_URL: ${REDIS_URL}
+    depends_on:
+      token-guard:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
   demo-client:
     build:
       context: ./demo-client
