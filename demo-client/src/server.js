@@ -33,23 +33,26 @@ function hash(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+function encryptDemoSession(redisKey, session) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", sessionEncryptionKey, iv);
+  cipher.setAAD(Buffer.from(redisKey, "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(session), "utf8"), cipher.final()]);
+  return JSON.stringify({
+    version: 1,
+    iv: iv.toString("base64url"),
+    tag: cipher.getAuthTag().toString("base64url"),
+    ciphertext: ciphertext.toString("base64url"),
+  });
+}
+
 async function storeDemoSession(session, refreshExpiresAt) {
   if (refreshExpiresAt <= Math.floor(Date.now() / 1000)) {
     throw new Error("Refresh token expired before session creation");
   }
   const sessionId = randomBytes(32).toString("base64url");
   const redisKey = `tg:demo:session:${hash(sessionId)}`;
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", sessionEncryptionKey, iv);
-  cipher.setAAD(Buffer.from(redisKey, "utf8"));
-  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(session), "utf8"), cipher.final()]);
-  const record = JSON.stringify({
-    version: 1,
-    iv: iv.toString("base64url"),
-    tag: cipher.getAuthTag().toString("base64url"),
-    ciphertext: ciphertext.toString("base64url"),
-  });
-  const saved = await redis.set(redisKey, record, { EXAT: refreshExpiresAt, NX: true });
+  const saved = await redis.set(redisKey, encryptDemoSession(redisKey, session), { EXAT: refreshExpiresAt, NX: true });
   if (saved !== "OK") throw new Error("Could not store demo session");
   return sessionId;
 }
@@ -201,8 +204,10 @@ function demoSessionKey(request) {
 
 async function loadDemoSession(sessionKey) {
   const sessionJson = sessionKey && await redis.get(sessionKey);
-  if (!sessionJson) return null;
+  return sessionJson ? decryptDemoSession(sessionKey, sessionJson) : null;
+}
 
+function decryptDemoSession(sessionKey, sessionJson) {
   const record = JSON.parse(sessionJson);
   const decipher = createDecipheriv("aes-256-gcm", sessionEncryptionKey, Buffer.from(record.iv, "base64url"));
   decipher.setAAD(Buffer.from(sessionKey, "utf8"));
@@ -221,6 +226,112 @@ async function signOutLink(sessionKey) {
   const intent = randomBytes(32).toString("base64url");
   await redis.set(`tg:demo:logout:intent:${hash(intent)}`, sessionKey, { EX: 900 });
   return `<a class="button" href="/logout/start?intent=${intent}">Sign out</a>`;
+}
+
+async function sessionActions(sessionKey) {
+  const intent = randomBytes(32).toString("base64url");
+  await redis.set(`tg:demo:refresh:intent:${hash(intent)}`, sessionKey, { EX: 900 });
+  return `<form method="post" action="/refresh">
+    <input type="hidden" name="intent" value="${intent}">
+    <button class="button" type="submit">Refresh access token</button>
+  </form>${await signOutLink(sessionKey)}`;
+}
+
+// Replace only the version we read. This also prevents restoring a session
+// that was deleted by a simultaneous sign-out.
+async function updateDemoSession(sessionKey, previous, replacement, expiresAt = 0) {
+  return await redis.eval(`
+    if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+    if ARGV[2] == "" then return redis.call("DEL", KEYS[1]) end
+    if ARGV[3] == "0" then
+      redis.call("SET", KEYS[1], ARGV[2], "KEEPTTL")
+    else
+      redis.call("SET", KEYS[1], ARGV[2], "EXAT", ARGV[3])
+    end
+    return 1
+  `, { keys: [sessionKey], arguments: [previous, replacement, String(expiresAt)] }) === 1;
+}
+
+function setSessionCookie(response, sessionId, maxAge) {
+  const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
+  response.setHeader("Set-Cookie",
+    `${sessionCookieName}=${sessionId}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`);
+}
+
+async function refreshSession(request, response) {
+  const sessionKey = demoSessionKey(request);
+  if (!sessionKey || request.headers["content-type"]?.split(";")[0] !== "application/x-www-form-urlencoded") {
+    page(response, 403, "Refresh unavailable", "Start from the signed-in demo page.");
+    return;
+  }
+  let body = "";
+  for await (const chunk of request) {
+    body += chunk.toString("utf8");
+    if (body.length > 1024) {
+      page(response, 400, "Invalid refresh request", "Return to the demo and try again.");
+      return;
+    }
+  }
+  const intents = new URLSearchParams(body).getAll("intent");
+  const intent = intents[0] ?? "";
+  const intentKey = `tg:demo:refresh:intent:${hash(intent)}`;
+  if (intents.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(intent)
+      || await redis.get(intentKey) !== sessionKey || await redis.getDel(intentKey) !== sessionKey) {
+    page(response, 403, "Refresh unavailable", "Return to the demo for a new refresh button.");
+    return;
+  }
+
+  const previous = await redis.get(sessionKey);
+  const session = previous && decryptDemoSession(sessionKey, previous);
+  if (!session) {
+    page(response, 401, "Session expired", '<a class="button" href="/login">Sign in again</a>');
+    return;
+  }
+  // Keep the claim until the exchange settles. A process restart must not
+  // make a possibly used refresh token eligible for another exchange.
+  const claimed = encryptDemoSession(sessionKey, { ...session, refreshPending: true });
+  if (session.refreshPending || !await updateDemoSession(sessionKey, previous, claimed)) {
+    page(response, 409, "Refresh already started", 'Return to the demo to check the session, or <a href="/login">sign in again</a>.');
+    return;
+  }
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const upstream = await fetch(tokenUrl, {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "refresh_token", client_id: clientId, refresh_token: session.refreshToken,
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!upstream.ok) throw new Error("Refresh failed");
+    const { access_token, refresh_token, expires_in, refresh_token_expires_at } = await upstream.json();
+    const currentTime = Math.floor(Date.now() / 1000);
+    if (typeof access_token !== "string" || !access_token || access_token === session.accessToken
+        || typeof refresh_token !== "string" || !refresh_token || refresh_token === session.refreshToken
+        || !Number.isSafeInteger(expires_in) || expires_in <= 0
+        || !Number.isSafeInteger(refresh_token_expires_at) || refresh_token_expires_at <= currentTime) {
+      throw new Error("Invalid refresh response");
+    }
+    const updated = encryptDemoSession(sessionKey, {
+      ...session,
+      accessToken: access_token,
+      refreshToken: refresh_token,
+      accessExpiresAt: now + expires_in,
+      refreshExpiresAt: refresh_token_expires_at,
+    });
+    if (!await updateDemoSession(sessionKey, claimed, updated, refresh_token_expires_at)) {
+      throw new Error("Session changed during refresh");
+    }
+    setSessionCookie(response, cookieValue(request, sessionCookieName), refresh_token_expires_at - currentTime);
+    response.writeHead(303, { Location: "/orders", "Cache-Control": "no-store" });
+    response.end();
+  } catch {
+    await updateDemoSession(sessionKey, claimed, "");
+    setSessionCookie(response, "", 0);
+    page(response, 401, "Refresh failed", '<a class="button" href="/login">Sign in again</a>');
+  }
 }
 
 async function startLogout(request, response, url) {
@@ -322,6 +433,7 @@ function page(response, status, title, message) {
     .copy .greeting { color: #23344a; font-size: 18px; font-weight: 650; overflow-wrap: anywhere; }
     .copy .button { display: inline-flex; align-items: center; gap: 12px; margin: 7px 0 4px; padding: 13px 18px; border-radius: 12px; color: #fff; background: #315ce8; box-shadow: 0 8px 18px #315ce833; font-size: 14px; font-weight: 700; text-decoration: none; transition: background .15s ease, transform .15s ease; }
     .copy .button:hover { transform: translateY(-1px); background: #244bc9; }
+    .copy button.button { border: 0; cursor: pointer; font-family: inherit; }
     .copy .button:focus-visible, .back:focus-visible { outline: 3px solid #8da9ff; outline-offset: 3px; }
     .copy .subtle { margin-top: 15px; color: #8290a4; font-size: 13px; }
     .copy h2 { margin: 22px 0 8px; color: #43536b; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; }
@@ -531,6 +643,10 @@ const server = createServer((request, response) => {
     try {
       const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
       process.stdout.write(`Demo client request: ${request.method} ${url.pathname}\n`);
+      if (request.method === "POST" && url.pathname === "/refresh") {
+        await refreshSession(request, response);
+        return;
+      }
       if (request.method !== "GET") {
         response.writeHead(405, { Allow: "GET", "Cache-Control": "no-store" });
         response.end("Method not allowed");
@@ -540,7 +656,7 @@ const server = createServer((request, response) => {
         const sessionKey = demoSessionKey(request);
         const session = await loadDemoSession(sessionKey);
         if (session) {
-          page(response, 200, "Token Guard demo client", renderGreeting(session) + await signOutLink(sessionKey));
+          page(response, 200, "Token Guard demo client", renderGreeting(session) + await sessionActions(sessionKey));
           return;
         }
         page(
@@ -571,6 +687,17 @@ const server = createServer((request, response) => {
         page(response, 200, "Signed out", '<a class="button" href="/login">Sign in again</a>');
         return;
       }
+      if (url.pathname === "/orders") {
+        const sessionKey = demoSessionKey(request);
+        const session = await loadDemoSession(sessionKey);
+        if (!session) {
+          page(response, 401, "Session expired", '<a class="button" href="/login">Sign in again</a>');
+          return;
+        }
+        const orders = ordersAudience ? await loadOrders(session.accessToken) : undefined;
+        page(response, 200, "Demo account", renderGreeting(session) + renderOrders(orders) + await sessionActions(sessionKey));
+        return;
+      }
       if (url.pathname === "/result") {
         const result = cookieValue(request, "tg_demo_result");
         const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
@@ -596,8 +723,8 @@ const server = createServer((request, response) => {
           const tokenMarkup = `<p>Token Guard returned these values. They are shown once and disappear when you refresh this page.</p>${tokenSections}`;
           const sessionKey = demoSessionKey(request);
           const session = await loadDemoSession(sessionKey);
-          const logoutLink = session ? await signOutLink(sessionKey) : "";
-          page(response, 200, "Authorization complete", renderGreeting(session) + renderOrders(tokens.orders) + logoutLink + tokenMarkup);
+          const actions = session ? await sessionActions(sessionKey) : "";
+          page(response, 200, "Authorization complete", renderGreeting(session) + renderOrders(tokens.orders) + actions + tokenMarkup);
           return;
         }
         if (result === "approved") {

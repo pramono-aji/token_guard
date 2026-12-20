@@ -67,8 +67,10 @@ and the test provider, so they cover the protocol flow without a Google
 account or a browser.
 
 The Chromium test runs in the same stack with Playwright. It clicks through
-sign-in and consent, then verifies that one Sign out click clears both browser
-cookies and both Redis sessions. Run it alone with
+sign-in and consent, uses **Refresh access token** to rotate the token pair,
+and confirms that Orders loads after the original access token expires.
+It then verifies that one sign-out click revokes the family and clears both
+browser cookies and Redis sessions. Run it alone with
 `python3 scripts/run_integration.py -k browser`.
 
 ### Protected Orders API
