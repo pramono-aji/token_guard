@@ -26,7 +26,7 @@ from dpop import (
 )
 from test_integration import (
     BILLING_AUDIENCE, DEMO, INTEGRATION_TOKEN_URL, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form,
-    db, digest, introspect, parallel_refresh_responses, proof_key, read_demo_record, refresh,
+    db, digest, introspect, orders_nonce, parallel_refresh_responses, proof_key, read_demo_record, refresh,
     replace_dpop_thumbprints, request, seed_grant, sign_dpop_proof as sign_proof, sign_orders_proof,
     sign_token_proof, submit_consent, token_nonce,
 )
@@ -440,6 +440,50 @@ def test_concurrent_dpop_refresh_allows_only_one_success(browser, db, proof_key)
     assert refresh(winner["refresh_token"], 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
 
 
+def test_orders_nonce_challenges_missing_expired_and_other_server_nonces(db, proof_key):
+    _, _, token, _ = seed_grant(db, proof_key)
+    authorization = {"Authorization": f"DPoP {token}"}
+    first_proof = sign_orders_proof(proof_key, token)
+    headers, _ = call(ORDERS + "/orders", 401, headers={
+        **authorization, "DPoP": first_proof,
+    })
+    assert headers["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+    assert headers["Cache-Control"] == "no-store"
+    assert len(headers.get_all("DPoP-Nonce")) == 1
+    stale = headers["DPoP-Nonce"]
+    nonce_key = "tg:dpop:nonce:orders-api:" + digest(stale).hexdigest()
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        assert redis.get(nonce_key).decode() == proof_key.thumbprint()
+        assert 0 < redis.ttl(nonce_key) <= 60
+        redis.delete(nonce_key)
+
+    headers, _ = call(ORDERS + "/orders", 401, headers={
+        **authorization, "DPoP": sign_orders_proof(proof_key, token, nonce=stale),
+    })
+    assert headers["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+    current = headers["DPoP-Nonce"]
+    assert current != stale
+
+    token_guard_nonce = token_nonce(proof_key)
+    headers, _ = call(ORDERS + "/orders", 401, headers={
+        **authorization, "DPoP": sign_orders_proof(proof_key, token, nonce=token_guard_nonce),
+    })
+    assert headers["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+
+    other_key = ECKey.generate_key("P-256")
+    _, _, other_token, _ = seed_grant(db, other_key)
+    other_nonce = orders_nonce(other_key, other_token)
+    headers, _ = call(ORDERS + "/orders", 401, headers={
+        **authorization, "DPoP": sign_orders_proof(proof_key, token, nonce=other_nonce),
+    })
+    assert headers["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+
+    _, body = call(ORDERS + "/orders", 200, headers={
+        **authorization, "DPoP": sign_orders_proof(proof_key, token, nonce=current),
+    })
+    assert json.loads(body)["orders"][0]["id"] == "ORD-1001"
+
+
 def test_dpop_orders_accepts_fresh_proofs_until_family_revocation(browser, proof_key):
     tokens = issue_bound_tokens(browser, proof_key)
     access, original_refresh = tokens["access_token"], tokens["refresh_token"]
@@ -449,7 +493,8 @@ def test_dpop_orders_accepts_fresh_proofs_until_family_revocation(browser, proof
     assert details["cnf"] == {"jkt": proof_key.thumbprint()}
     assert details["aud"] == [ORDERS_AUDIENCE]
 
-    headers = {"Authorization": f"DPoP {access}", "DPoP": sign_orders_proof(proof_key, access)}
+    nonce = orders_nonce(proof_key, access)
+    headers = {"Authorization": f"DPoP {access}", "DPoP": sign_orders_proof(proof_key, access, nonce=nonce)}
     _, body = call(ORDERS + "/orders", 200, headers=headers)
     assert json.loads(body)["orders"][0]["id"] == "ORD-1001"
     rejected, _ = call(ORDERS + "/orders", 401, headers=headers)
@@ -458,12 +503,12 @@ def test_dpop_orders_accepts_fresh_proofs_until_family_revocation(browser, proof
     rotated = refresh(original_refresh, 200, proof=sign_token_proof(proof_key))
     access = rotated["access_token"]
     assert introspect(access)["cnf"] == {"jkt": proof_key.thumbprint()}
-    headers = {"Authorization": f"DPoP {access}", "DPoP": sign_orders_proof(proof_key, access)}
+    headers = {"Authorization": f"DPoP {access}", "DPoP": sign_orders_proof(proof_key, access, nonce=nonce)}
     call(ORDERS + "/orders", 200, headers=headers)
 
     assert refresh(original_refresh, 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
     assert introspect(access) == {"active": False}
-    headers["DPoP"] = sign_orders_proof(proof_key, access)
+    headers["DPoP"] = sign_orders_proof(proof_key, access, nonce=nonce)
     rejected, _ = call(ORDERS + "/orders", 401, headers=headers)
     assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
 
@@ -475,25 +520,27 @@ def test_dpop_orders_rejects_bearer_scheme_and_invalid_proofs(browser, proof_key
     assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
     call(ORDERS + "/orders", 401, headers={**bearer, "DPoP": sign_orders_proof(proof_key, token)})
 
+    nonce = orders_nonce(proof_key, token)
     headers = {"Authorization": f"DPoP {token}"}
     wrong_proofs = [
         {},
-        {"DPoP": sign_orders_proof(ECKey.generate_key("P-256"), token)},
-        {"DPoP": sign_orders_proof(proof_key, "another-token")},
-        {"DPoP": sign_orders_proof(proof_key, token, htm="POST")},
-        {"DPoP": sign_orders_proof(proof_key, token, htu=ORDERS + "/another-path")},
-        {"DPoP": sign_orders_proof(proof_key, token, iat=int(time.time()) - 120)},
+        {"DPoP": sign_orders_proof(ECKey.generate_key("P-256"), token, nonce=nonce)},
+        {"DPoP": sign_orders_proof(proof_key, "another-token", nonce=nonce)},
+        {"DPoP": sign_orders_proof(proof_key, token, htm="POST", nonce=nonce)},
+        {"DPoP": sign_orders_proof(proof_key, token, htu=ORDERS + "/another-path", nonce=nonce)},
+        {"DPoP": sign_orders_proof(proof_key, token, iat=int(time.time()) - 120, nonce=nonce)},
     ]
     for candidate in wrong_proofs:
         rejected, _ = call(ORDERS + "/orders", 401, headers={**headers, **candidate})
         assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_dpop_proof"'
-    call(ORDERS + "/orders", 200, headers={**headers, "DPoP": sign_orders_proof(proof_key, token)})
+    call(ORDERS + "/orders", 200, headers={**headers, "DPoP": sign_orders_proof(proof_key, token, nonce=nonce)})
 
 
 @pytest.mark.parametrize(("expire_access_token", "expected_status"), [(False, 403), (True, 401)])
 def test_dpop_orders_enforces_scope_and_expiry(db, proof_key, expire_access_token, expected_status):
     scope = "orders:read" if expire_access_token else "profile"
     _, family, token, _ = seed_grant(db, proof_key, scope=scope)
+    nonce = orders_nonce(proof_key, token)
     if expire_access_token:
         db.execute(
             """UPDATE access_tokens SET expires_at = issued_at + interval '1 microsecond'
@@ -501,7 +548,7 @@ def test_dpop_orders_enforces_scope_and_expiry(db, proof_key, expire_access_toke
             (family,),
         )
         assert introspect(token) == {"active": False}
-    headers = {"Authorization": f"DPoP {token}", "DPoP": sign_orders_proof(proof_key, token)}
+    headers = {"Authorization": f"DPoP {token}", "DPoP": sign_orders_proof(proof_key, token, nonce=nonce)}
     call(ORDERS + "/orders", expected_status, headers=headers)
 
 

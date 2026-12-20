@@ -121,6 +121,10 @@ For a bound token, send `Authorization: DPoP <access_token>` and a fresh signed
 `DPoP` proof for `GET` at the configured `ORDERS_API_URL`. Orders checks the
 proof against the token hash and the `cnf.jkt` from introspection, and uses
 Redis to reject repeated proofs. Orders rejects a bound token sent as Bearer.
+For a valid proof without a current Orders nonce, Orders returns `401` with
+`WWW-Authenticate: DPoP error="use_dpop_nonce"` and `DPoP-Nonce`. Retry with a
+fresh proof containing that nonce. Orders and Token Guard issue separate nonces;
+the demo handles both challenges automatically.
 
 Each resource server sends its HTTP Basic credentials and a form-encoded
 `token` field to `/introspect`. Token Guard checks the caller's registered

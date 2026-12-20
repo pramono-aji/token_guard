@@ -144,9 +144,19 @@ def fixture(case, client_id, audience, thumbprint):
 
 def orders(token, expected_status, expected_error=None, *, key=None):
     proof_url = os.environ.get("ORDERS_API_URL") or ORDERS + "/orders"
+    nonce = None
+    if token and expected_status in (200, 403):
+        challenge, headers = request(
+            ORDERS + "/orders", 401, authorization=f"DPoP {token}",
+            proof=sign_proof(key, "GET", proof_url, token), include_headers=True,
+        )
+        nonce = headers.get("DPoP-Nonce")
+        check(challenge.get("detail") == "A current DPoP nonce is required"
+              and headers.get("WWW-Authenticate") == 'DPoP error="use_dpop_nonce"'
+              and nonce, "expected an Orders DPoP nonce challenge")
     payload = request(
         ORDERS + "/orders", expected_status, authorization=f"DPoP {token}" if token else None,
-        proof=sign_proof(key, "GET", proof_url, token) if token else None,
+        proof=sign_proof(key, "GET", proof_url, token, nonce=nonce) if token else None,
     )
     if expected_status == 200:
         result = payload.get("orders")

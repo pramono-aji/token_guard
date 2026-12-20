@@ -1,9 +1,12 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+import hashlib
 from http.client import HTTPException as HTTPTransportError
+import hmac
 import json
 import os
+import secrets
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener
 
@@ -22,6 +25,7 @@ INTROSPECTION_SECRET = os.environ.get("ORDERS_INTROSPECTION_SECRET", "")
 AUDIENCE = os.environ.get("ORDERS_API_AUDIENCE", "")
 ORDERS_SCOPE = "orders:read"
 ORDERS_API_URL = os.environ.get("ORDERS_API_URL", "http://localhost:3001/orders")
+DPOP_NONCE_TTL_SECONDS = 60
 NO_STORE = {"Cache-Control": "no-store"}
 redis = Redis.from_url(
     os.environ.get("REDIS_URL", "redis://localhost:6379/0"),
@@ -111,6 +115,25 @@ async def require_orders_scope(request: Request) -> None:
             request.headers.getlist("dpop"), method=request.method, url=ORDERS_API_URL,
             access_token=token, expected_thumbprint=thumbprint,
         )
+        nonce = proof.nonce
+        nonce_key = (
+            f"tg:dpop:nonce:orders-api:{hashlib.sha256(nonce.encode('ascii')).hexdigest()}"
+            if nonce and len(nonce) == 43 and nonce.isascii() else None
+        )
+        nonce_owner = await redis.get(nonce_key) if nonce_key else None
+        if nonce_owner is None or not hmac.compare_digest(nonce_owner, thumbprint.encode("ascii")):
+            challenge = secrets.token_urlsafe(32)
+            challenge_key = f"tg:dpop:nonce:orders-api:{hashlib.sha256(challenge.encode('ascii')).hexdigest()}"
+            if not await redis.set(challenge_key, thumbprint, nx=True, ex=DPOP_NONCE_TTL_SECONDS):
+                raise RedisError("Could not store the DPoP nonce")
+            raise HTTPException(
+                401, "A current DPoP nonce is required",
+                headers={
+                    **NO_STORE,
+                    "WWW-Authenticate": 'DPoP error="use_dpop_nonce"',
+                    "DPoP-Nonce": challenge,
+                },
+            )
         await dpop.claim_dpop_proof(redis, proof, receiver="orders-api")
     except dpop.DPoPProofError:
         raise HTTPException(

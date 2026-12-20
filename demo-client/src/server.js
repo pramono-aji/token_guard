@@ -124,16 +124,23 @@ function isDpopTokenType(type) {
 
 async function loadOrders({ accessToken, dpopPrivateJwk }) {
   try {
-    const headers = {
-      Accept: "application/json",
-      Authorization: `DPoP ${accessToken}`,
-      DPoP: signDpopProof(dpopPrivateJwk, "GET", ordersUrl, { accessToken }),
-    };
-    const response = await fetch(ordersUrl, {
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(5_000),
-    });
+    async function send(nonce) {
+      return fetch(ordersUrl, {
+        headers: {
+          Accept: "application/json",
+          Authorization: `DPoP ${accessToken}`,
+          DPoP: signDpopProof(dpopPrivateJwk, "GET", ordersUrl, { accessToken, nonce }),
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
+      });
+    }
+    let response = await send();
+    const nonce = response.headers.get("DPoP-Nonce");
+    if (response.status === 401 && nonce
+      && /(?:^|\s|,)DPoP\s+error="use_dpop_nonce"(?:\s|,|$)/i.test(response.headers.get("WWW-Authenticate") ?? "")) {
+      response = await send(nonce);
+    }
     if (!response.ok) return null;
     const { orders } = await response.json();
     if (!Array.isArray(orders) || orders.some((order) =>

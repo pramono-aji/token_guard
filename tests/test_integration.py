@@ -123,6 +123,14 @@ def sign_orders_proof(key, token, **claims):
     })
 
 
+def orders_nonce(key, token):
+    headers, _ = call(ORDERS + "/orders", 401, headers={
+        "Authorization": f"DPoP {token}", "DPoP": sign_orders_proof(key, token),
+    })
+    assert headers["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+    return headers["DPoP-Nonce"]
+
+
 def read_demo_record(redis, key):
     record = json.loads(redis.get(key))
     assert set(record) == {"version", "iv", "tag", "ciphertext"}
@@ -220,8 +228,9 @@ def test_resource_servers_are_isolated_by_audience(db, proof_key):
     assert introspect(billing, "billing-api", "integration-billing-only")["aud"] == [BILLING_AUDIENCE]
     assert introspect(orders, "billing-api", "integration-billing-only") == {"active": False}
     assert introspect(billing) == {"active": False}
+    nonce = orders_nonce(proof_key, orders)
     call(ORDERS + "/orders", 200, headers={
-        "Authorization": f"DPoP {orders}", "DPoP": sign_orders_proof(proof_key, orders),
+        "Authorization": f"DPoP {orders}", "DPoP": sign_orders_proof(proof_key, orders, nonce=nonce),
     })
     call(ORDERS + "/orders", 401, headers={
         "Authorization": f"DPoP {billing}", "DPoP": sign_orders_proof(proof_key, billing),

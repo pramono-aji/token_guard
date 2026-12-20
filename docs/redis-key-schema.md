@@ -165,6 +165,16 @@ mismatched nonce, then returns it in the `DPoP-Nonce` header. The nonce may be
 used with multiple proofs from that key until it expires. Token Guard checks
 the nonce before reserving the proof ID or consuming the grant.
 
+### Orders API DPoP nonce
+
+`tg:dpop:nonce:orders-api:<sha256(nonce)>`
+
+TTL: 60 seconds. The value is the bound DPoP public key thumbprint. The Orders
+API challenges a valid proof with a missing, expired, or mismatched nonce using
+`401`, `WWW-Authenticate: DPoP error="use_dpop_nonce"`, and `DPoP-Nonce`.
+Token Guard token-endpoint nonces do not work at Orders. Orders checks its nonce
+before reserving the proof identifier; a fresh proof must accompany the retry.
+
 ### Refresh retry response
 
 `tg:refresh:retry:<sha256(successor_refresh_token)>`
