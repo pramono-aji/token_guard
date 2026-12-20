@@ -45,6 +45,19 @@ disposable rows in the local Compose PostgreSQL database and removes them after
 each case. The checks cover health, Orders authorization, introspection, and
 refresh rotation. They can run without Google sign-in.
 
+### API integration tests
+
+Run `python3 scripts/run_integration.py` with Docker Compose and OpenSSL
+installed. To select cases, pass pytest arguments such as `-k logout`.
+The runner creates a separate Compose project with its own PostgreSQL and
+Redis volumes, generates test keys, and removes the project and volumes on
+exit. The test services communicate on their Compose network.
+
+The suite covers refresh rotation and family revocation, isolation between
+Orders and Billing audiences, and logout cleanup across Token Guard and the
+demo. The logout test starts from seeded, signed-in sessions and sends HTTP
+requests through the real endpoints.
+
 ### Protected Orders API
 
 The separate `orders-api` service serves `GET /orders` on the Compose network.

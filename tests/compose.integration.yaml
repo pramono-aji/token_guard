@@ -1,0 +1,98 @@
+x-app: &app
+  build:
+    context: ..
+    dockerfile: Dockerfile
+
+x-health: &health
+  interval: 2s
+  timeout: 3s
+  retries: 30
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: integration
+      POSTGRES_USER: integration
+      POSTGRES_PASSWORD: integration
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *health
+      test: ["CMD", "pg_isready", "-U", "integration", "-d", "integration"]
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      <<: *health
+      test: ["CMD", "redis-cli", "ping"]
+
+  token-guard:
+    <<: *app
+    environment:
+      DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
+      REDIS_URL: redis://redis:6379/0
+      OAUTH_CLIENT_ID: integration-demo
+      OAUTH_REDIRECT_URI: http://demo-client:5000/callback
+      TOKEN_GUARD_PRIVATE_KEY_B64: ${INTEGRATION_SIGNING_KEY_B64:?Use scripts/run_integration.py}
+      TOKEN_GUARD_KEY_ID: integration-key
+      TOKEN_GUARD_ISSUER: http://token-guard:3000
+      ORDERS_API_AUDIENCE: https://orders.example.test
+      ORDERS_INTROSPECTION_SECRET: integration-orders-only
+      RESOURCE_SERVERS_JSON: '[{"client_id":"billing-api","secret":"integration-billing-only","audience":"https://billing.example.test"}]'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
+
+  orders-api:
+    <<: *app
+    command: ["uvicorn", "orders_api:app", "--host", "0.0.0.0", "--port", "3000"]
+    environment:
+      TOKEN_GUARD_INTROSPECTION_URL: http://token-guard:3000/introspect
+      ORDERS_API_AUDIENCE: https://orders.example.test
+      ORDERS_INTROSPECTION_SECRET: integration-orders-only
+    depends_on:
+      token-guard:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
+
+  demo-client:
+    build:
+      context: ../demo-client
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DEMO_CLIENT_ID: integration-demo
+      DEMO_CLIENT_REDIRECT_URI: http://demo-client:5000/callback
+      TOKEN_GUARD_AUTHORIZE_URL: http://token-guard:3000/authorize
+      TOKEN_GUARD_TOKEN_URL: http://token-guard:3000/token
+      TOKEN_GUARD_JWKS_URL: http://token-guard:3000/.well-known/jwks.json
+      TOKEN_GUARD_ISSUER: http://token-guard:3000
+      DEMO_SESSION_ENCRYPTION_KEY_B64: ${INTEGRATION_SESSION_KEY_B64:?Use scripts/run_integration.py}
+    depends_on:
+      token-guard:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+
+  pytest:
+    build:
+      context: ..
+      dockerfile: tests/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
+      REDIS_URL: redis://redis:6379/0
+      DEMO_SESSION_ENCRYPTION_KEY_B64: ${INTEGRATION_SESSION_KEY_B64:?Use scripts/run_integration.py}
+
+volumes:
+  postgres_data:
+  redis_data:
