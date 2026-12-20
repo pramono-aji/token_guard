@@ -137,6 +137,16 @@ Set the raw random session cookie only in the browser, with HttpOnly, Secure in
 HTTPS, SameSite=Lax, and Path attributes. Redis stores its hash, never its raw
 value. Logout deletes this key and clears the cookie.
 
+### DPoP proof replay
+
+`tg:dpop:replay:<receiver>:<jwk_thumbprint>:<sha256(jti)>`
+
+A validated proof reserves its identifier with one atomic `SET NX EX`. The
+receiver is a server-configured identifier shared by replicas. Each reservation
+stores a marker for 65 seconds, covering the 60-second proof age limit and five
+seconds of future clock tolerance. Redis errors prevent reservation. This
+helper is ready to call when the token and resource endpoints adopt DPoP.
+
 ## Completion and expiry
 
 On approval or denial, write the consent decision to PostgreSQL, then delete

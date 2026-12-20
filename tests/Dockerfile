@@ -5,5 +5,6 @@ ARG PLAYWRIGHT_VERSION
 WORKDIR /integration
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt 'pytest>=8,<10' "playwright==${PLAYWRIGHT_VERSION}"
-COPY tests/test_integration.py tests/test_browser.py ./
+COPY dpop.py ./
+COPY tests/test_integration.py tests/test_browser.py tests/test_dpop.py ./
 CMD ["python", "-m", "pytest", "-q"]
