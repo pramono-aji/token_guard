@@ -1,4 +1,6 @@
 import base64
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 from http.cookiejar import CookieJar
@@ -7,6 +9,7 @@ import json
 import os
 import re
 import secrets
+from threading import Barrier
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -33,7 +36,7 @@ class RejectRedirects(HTTPRedirectHandler):
 HTTP = build_opener(ProxyHandler({}), RejectRedirects())
 
 
-def call(url, status, form=None, headers=None, *, opener=HTTP):
+def request(url, form=None, headers=None, *, opener=HTTP):
     headers = dict(headers or {})
     data = None
     if form is not None:
@@ -44,8 +47,13 @@ def call(url, status, form=None, headers=None, *, opener=HTTP):
     except HTTPError as error:
         response = error
     with response:
-        assert response.code == status, f"{urlsplit(url).path}: expected {status}, got {response.code}"
-        return response.headers, response.read()
+        return response.code, response.headers, response.read()
+
+
+def call(url, status, form=None, headers=None, *, opener=HTTP):
+    actual_status, response_headers, body = request(url, form, headers, opener=opener)
+    assert actual_status == status, f"{urlsplit(url).path}: expected {status}, got {actual_status}"
+    return response_headers, body
 
 
 def introspect(token, client="orders-api", secret="integration-orders-only"):
@@ -55,11 +63,17 @@ def introspect(token, client="orders-api", secret="integration-orders-only"):
     return json.loads(body)
 
 
-def refresh(token, status):
-    _, body = call(TG + "/token", status, {
+def refresh_response(token):
+    status, _, body = request(TG + "/token", {
         "grant_type": "refresh_token", "client_id": "integration-demo", "refresh_token": token,
     })
-    return json.loads(body)
+    return status, json.loads(body)
+
+
+def refresh(token, status):
+    actual_status, body = refresh_response(token)
+    assert actual_status == status, f"/token: expected {status}, got {actual_status}"
+    return body
 
 
 def digest(value):
@@ -124,6 +138,23 @@ def test_refresh_rotation_and_family_revocation(db):
     assert introspect(access) == {"active": False}
     assert introspect(tokens["access_token"]) == {"active": False}
     assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_grant"
+
+
+def test_concurrent_refresh_allows_only_one_success(db):
+    _, _, _, refresh_token = seed_grant(db)
+    request_count = 100
+    start = Barrier(request_count, timeout=10)
+
+    def submit_refresh():
+        start.wait()
+        return refresh_response(refresh_token)
+
+    with ThreadPoolExecutor(max_workers=request_count) as executor:
+        pending = [executor.submit(submit_refresh) for _ in range(request_count)]
+        responses = [future.result() for future in pending]
+
+    outcomes = Counter((status, body.get("error")) for status, body in responses)
+    assert outcomes == {(200, None): 1, (400, "invalid_grant"): request_count - 1}
 
 
 def test_resource_servers_are_isolated_by_audience(db):
