@@ -11,17 +11,20 @@ import re
 import secrets
 from threading import Barrier
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from joserfc import jwt
+from joserfc.jwk import ECKey
 import psycopg
 import pytest
 from redis import Redis
 
 
 TG = "http://token-guard.integration.test:3000"
+INTEGRATION_TOKEN_URL = "http://token-guard:3000/token"
 DEMO = "http://demo-client.integration.test:5000"
 ORDERS = "http://orders-api:3000"
 ORDERS_AUDIENCE = "https://orders.example.test"
@@ -79,6 +82,34 @@ def refresh(token, status, *, proof=None):
 
 def digest(value):
     return hashlib.sha256(value.encode("ascii"))
+
+
+def sign_dpop_proof(key, *, claims=None, headers=None, signer=None):
+    return jwt.encode(
+        {
+            "typ": "dpop+jwt", "alg": "ES256", "jwk": key.as_dict(private=False),
+            **(headers or {}),
+        },
+        {
+            "jti": secrets.token_urlsafe(16), "iat": int(datetime.now(timezone.utc).timestamp()),
+            "htm": "POST", "htu": "https://guard.example.test/token",
+            **(claims or {}),
+        },
+        signer or key,
+    )
+
+
+def read_demo_record(redis, key):
+    record = json.loads(redis.get(key))
+    assert set(record) == {"version", "iv", "tag", "ciphertext"}
+    assert record["version"] == 1
+
+    def decode(field):
+        value = record[field]
+        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+    cipher = AESGCM(base64.b64decode(os.environ["DEMO_SESSION_ENCRYPTION_KEY_B64"]))
+    return json.loads(cipher.decrypt(decode("iv"), decode("ciphertext") + decode("tag"), key.encode()))
 
 
 @pytest.fixture
@@ -243,12 +274,19 @@ def browser():
     return build_opener(ProxyHandler({}), RejectRedirects(), HTTPCookieProcessor(CookieJar()))
 
 
-def upstream_request(browser, *, authorization_parameters=()):
+def replace_dpop_thumbprints(url, thumbprints):
+    parts = urlsplit(url)
+    params = [(name, value) for name, value in parse_qsl(parts.query) if name != "dpop_jkt"]
+    params.extend(("dpop_jkt", value) for value in thumbprints)
+    return parts._replace(query=urlencode(params)).geturl()
+
+
+def upstream_request(browser, *, dpop_thumbprints=None):
     headers, _ = call(DEMO + "/login", 302, opener=browser)
     app_authorize = headers["Location"]
     assert app_authorize.startswith(TG + "/authorize?")
-    if authorization_parameters:
-        app_authorize += "&" + urlencode(authorization_parameters)
+    if dpop_thumbprints is not None:
+        app_authorize = replace_dpop_thumbprints(app_authorize, dpop_thumbprints)
     app_state = parse_qs(urlsplit(app_authorize).query)["state"][0]
     headers, _ = call(app_authorize, 302, opener=browser)
     headers, _ = call(urljoin(TG, headers["Location"]), 302, opener=browser)
@@ -258,8 +296,8 @@ def upstream_request(browser, *, authorization_parameters=()):
     return upstream, app_state
 
 
-def consent_form(browser, *, authorization_parameters=()):
-    upstream, app_state = upstream_request(browser, authorization_parameters=authorization_parameters)
+def consent_form(browser, *, dpop_thumbprints=None):
+    upstream, app_state = upstream_request(browser, dpop_thumbprints=dpop_thumbprints)
     headers, _ = call(upstream, 302, opener=browser)
     headers, _ = call(headers["Location"], 303, opener=browser)
     headers, _ = call(urljoin(TG, headers["Location"]), 303, opener=browser)
@@ -290,14 +328,16 @@ def test_sign_in_consent_and_pkce_code_exchange(browser, db):
     fields, state = consent_form(browser)
     callback, query = submit_consent(browser, fields, state, "approved")
     with Redis.from_url(os.environ["REDIS_URL"]) as redis:
-        pending = json.loads(redis.get("tg:demo:oauth:" + digest(state).hexdigest()))
+        pending = read_demo_record(redis, "tg:demo:oauth:" + digest(state).hexdigest())
+    key = ECKey.import_key(pending["dpopPrivateJwk"])
+    proof_claims = {"htu": INTEGRATION_TOKEN_URL}
 
     form = {
         "grant_type": "authorization_code", "client_id": "integration-demo",
         "code": query["code"][0], "redirect_uri": DEMO + "/callback",
         "code_verifier": secrets.token_urlsafe(32),
     }
-    _, body = call(TG + "/token", 400, form)
+    _, body = call(TG + "/token", 400, form, {"DPoP": sign_dpop_proof(key, claims=proof_claims)})
     assert json.loads(body)["error"] == "invalid_grant"
 
     # The demo redeems the same code through its real callback with the right verifier.
@@ -315,8 +355,33 @@ def test_sign_in_consent_and_pkce_code_exchange(browser, db):
              AND 'orders:read' = ANY(c.granted_scopes)"""
     ).fetchone()[0] >= 1
 
-    _, body = call(TG + "/token", 400, {**form, "code_verifier": pending["codeVerifier"]})
+    _, body = call(
+        TG + "/token", 400, {**form, "code_verifier": pending["codeVerifier"]},
+        {"DPoP": sign_dpop_proof(key, claims=proof_claims)},
+    )
     assert json.loads(body)["error"] == "invalid_grant"
+
+
+def test_demo_finishes_preexisting_bearer_sign_in_and_refresh(browser):
+    fields, state = consent_form(browser, dpop_thumbprints=())
+    pending_key = "tg:demo:oauth:" + digest(state).hexdigest()
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        pending = read_demo_record(redis, pending_key)
+        del pending["dpopPrivateJwk"]
+        redis.set(pending_key, json.dumps(pending), keepttl=True)
+
+    callback, _ = submit_consent(browser, fields, state, "approved")
+    headers, _ = call(callback, 303, opener=browser)
+    assert headers["Location"] == "/result"
+    _, page = call(DEMO + "/result", 200, opener=browser)
+    assert b"ORD-1001" in page
+    intent = re.search(rb'name="intent" value="([A-Za-z0-9_-]{43})"', page)
+    assert intent is not None
+
+    headers, _ = call(DEMO + "/refresh", 303, {"intent": intent[1].decode()}, opener=browser)
+    assert headers["Location"] == "/orders"
+    _, page = call(DEMO + "/orders", 200, opener=browser)
+    assert b"ORD-1001" in page
 
 
 def test_denied_consent_returns_to_demo(browser):

@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySignature } from "node:crypto";
 import { createServer } from "node:http";
 import { createClient } from "redis";
+import { dpopThumbprint, generateDpopPrivateJwk, signDpopProof } from "./dpop.js";
 
 const port = Number(process.env.PORT ?? "5000");
 const clientId = process.env.DEMO_CLIENT_ID ?? "demo-client";
@@ -33,11 +34,11 @@ function hash(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-function encryptDemoSession(redisKey, session) {
+function encryptDemoRecord(redisKey, value) {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", sessionEncryptionKey, iv);
   cipher.setAAD(Buffer.from(redisKey, "utf8"));
-  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(session), "utf8"), cipher.final()]);
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
   return JSON.stringify({
     version: 1,
     iv: iv.toString("base64url"),
@@ -52,7 +53,7 @@ async function storeDemoSession(session, refreshExpiresAt) {
   }
   const sessionId = randomBytes(32).toString("base64url");
   const redisKey = `tg:demo:session:${hash(sessionId)}`;
-  const saved = await redis.set(redisKey, encryptDemoSession(redisKey, session), { EXAT: refreshExpiresAt, NX: true });
+  const saved = await redis.set(redisKey, encryptDemoRecord(redisKey, session), { EXAT: refreshExpiresAt, NX: true });
   if (saved !== "OK") throw new Error("Could not store demo session");
   return sessionId;
 }
@@ -73,10 +74,31 @@ function matches(left, right) {
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-async function loadOrders(accessToken) {
+function requestTokens(parameters, privateJwk) {
+  const headers = { Accept: "application/json" };
+  if (privateJwk) headers.DPoP = signDpopProof(privateJwk, "POST", tokenUrl);
+  return fetch(tokenUrl, {
+    method: "POST",
+    headers,
+    body: new URLSearchParams(parameters),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+}
+
+function matchesTokenType(type, privateJwk) {
+  return typeof type === "string" && type.toLowerCase() === (privateJwk ? "dpop" : "bearer");
+}
+
+async function loadOrders({ accessToken, dpopPrivateJwk }) {
   try {
+    const headers = {
+      Accept: "application/json",
+      Authorization: `${dpopPrivateJwk ? "DPoP" : "Bearer"} ${accessToken}`,
+    };
+    if (dpopPrivateJwk) headers.DPoP = signDpopProof(dpopPrivateJwk, "GET", ordersUrl, accessToken);
     const response = await fetch(ordersUrl, {
-      headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
+      headers,
       redirect: "error",
       signal: AbortSignal.timeout(5_000),
     });
@@ -204,13 +226,12 @@ function demoSessionKey(request) {
 
 async function loadDemoSession(sessionKey) {
   const sessionJson = sessionKey && await redis.get(sessionKey);
-  return sessionJson ? decryptDemoSession(sessionKey, sessionJson) : null;
+  return sessionJson ? decryptDemoRecord(sessionKey, JSON.parse(sessionJson)) : null;
 }
 
-function decryptDemoSession(sessionKey, sessionJson) {
-  const record = JSON.parse(sessionJson);
+function decryptDemoRecord(redisKey, record) {
   const decipher = createDecipheriv("aes-256-gcm", sessionEncryptionKey, Buffer.from(record.iv, "base64url"));
-  decipher.setAAD(Buffer.from(sessionKey, "utf8"));
+  decipher.setAAD(Buffer.from(redisKey, "utf8"));
   decipher.setAuthTag(Buffer.from(record.tag, "base64url"));
   return JSON.parse(Buffer.concat([
     decipher.update(Buffer.from(record.ciphertext, "base64url")), decipher.final(),
@@ -282,14 +303,14 @@ async function refreshSession(request, response) {
   }
 
   const previous = await redis.get(sessionKey);
-  const session = previous && decryptDemoSession(sessionKey, previous);
+  const session = previous && decryptDemoRecord(sessionKey, JSON.parse(previous));
   if (!session) {
     page(response, 401, "Session expired", '<a class="button" href="/login">Sign in again</a>');
     return;
   }
   // Keep the claim until the exchange settles. A process restart must not
   // make a possibly used refresh token eligible for another exchange.
-  const claimed = encryptDemoSession(sessionKey, { ...session, refreshPending: true });
+  const claimed = encryptDemoRecord(sessionKey, { ...session, refreshPending: true });
   if (session.refreshPending || !await updateDemoSession(sessionKey, previous, claimed)) {
     page(response, 409, "Refresh already started", 'Return to the demo to check the session, or <a href="/login">sign in again</a>.');
     return;
@@ -297,24 +318,20 @@ async function refreshSession(request, response) {
 
   try {
     const now = Math.floor(Date.now() / 1000);
-    const upstream = await fetch(tokenUrl, {
-      method: "POST",
-      body: new URLSearchParams({
-        grant_type: "refresh_token", client_id: clientId, refresh_token: session.refreshToken,
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-    });
+    const upstream = await requestTokens({
+      grant_type: "refresh_token", client_id: clientId, refresh_token: session.refreshToken,
+    }, session.dpopPrivateJwk);
     if (!upstream.ok) throw new Error("Refresh failed");
-    const { access_token, refresh_token, expires_in, refresh_token_expires_at } = await upstream.json();
+    const { access_token, refresh_token, expires_in, refresh_token_expires_at, token_type } = await upstream.json();
     const currentTime = Math.floor(Date.now() / 1000);
-    if (typeof access_token !== "string" || !access_token || access_token === session.accessToken
+    if (!matchesTokenType(token_type, session.dpopPrivateJwk)
+        || typeof access_token !== "string" || !access_token || access_token === session.accessToken
         || typeof refresh_token !== "string" || !refresh_token || refresh_token === session.refreshToken
         || !Number.isSafeInteger(expires_in) || expires_in <= 0
         || !Number.isSafeInteger(refresh_token_expires_at) || refresh_token_expires_at <= currentTime) {
       throw new Error("Invalid refresh response");
     }
-    const updated = encryptDemoSession(sessionKey, {
+    const updated = encryptDemoRecord(sessionKey, {
       ...session,
       accessToken: access_token,
       refreshToken: refresh_token,
@@ -500,15 +517,18 @@ async function startAuthorization(response) {
   const nonce = randomBytes(32).toString("base64url");
   const codeVerifier = randomBytes(32).toString("base64url");
   const codeChallenge = createHash("sha256").update(codeVerifier, "ascii").digest("base64url");
+  const dpopPrivateJwk = generateDpopPrivateJwk();
   const transaction = {
     state,
     codeVerifier,
     nonce,
+    dpopPrivateJwk,
     createdAt: Math.floor(Date.now() / 1000),
   };
+  const transactionKey = `tg:demo:oauth:${hash(state)}`;
   const stored = await redis.set(
-    `tg:demo:oauth:${hash(state)}`,
-    JSON.stringify(transaction),
+    transactionKey,
+    encryptDemoRecord(transactionKey, transaction),
     { EX: transactionTtlSeconds, NX: true },
   );
   if (!stored) {
@@ -525,6 +545,7 @@ async function startAuthorization(response) {
     state,
     code_challenge: codeChallenge,
     code_challenge_method: "S256",
+    dpop_jkt: dpopThumbprint(dpopPrivateJwk),
     nonce,
   }).toString();
   if (ordersAudience) authorize.searchParams.append("resource", ordersAudience);
@@ -547,7 +568,8 @@ async function completeAuthorization(request, response, url) {
     return;
   }
 
-  const transactionJson = await redis.getDel(`tg:demo:oauth:${hash(states[0])}`);
+  const transactionKey = `tg:demo:oauth:${hash(states[0])}`;
+  const transactionJson = await redis.getDel(transactionKey);
   if (!transactionJson) {
     clearStateCookie(response);
     page(response, 400, "Authorization expired", "Start a new sign-in from the demo client.");
@@ -555,13 +577,16 @@ async function completeAuthorization(request, response, url) {
   }
   let transaction;
   try {
-    transaction = JSON.parse(transactionJson);
+    const record = JSON.parse(transactionJson);
+    // A pre-deployment transaction can finish with its original Bearer grant.
+    transaction = record?.version === 1 ? decryptDemoRecord(transactionKey, record) : record;
   } catch {
     clearStateCookie(response);
     page(response, 400, "Authorization failed", "The saved OAuth request was invalid.");
     return;
   }
-  if (!transaction || !matches(transaction.state, states[0]) || !transaction.codeVerifier) {
+  if (typeof transaction?.state !== "string" || !matches(transaction.state, states[0])
+      || typeof transaction.codeVerifier !== "string" || !transaction.codeVerifier) {
     clearStateCookie(response);
     page(response, 400, "Authorization failed", "The saved OAuth request was invalid.");
     return;
@@ -587,26 +612,22 @@ async function completeAuthorization(request, response, url) {
 
   try {
     const exchangeStartedAt = Math.floor(Date.now() / 1000);
-    const tokenHttpResponse = await fetch(tokenUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code: codes[0],
-        redirect_uri: redirectUri,
-        client_id: clientId,
-        code_verifier: transaction.codeVerifier,
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
+    const tokenHttpResponse = await requestTokens({
+      grant_type: "authorization_code",
+      code: codes[0],
+      redirect_uri: redirectUri,
+      client_id: clientId,
+      code_verifier: transaction.codeVerifier,
+    }, transaction.dpopPrivateJwk);
     const tokenResponse = await tokenHttpResponse.json();
     if (!tokenHttpResponse.ok || typeof tokenResponse?.access_token !== "string") {
       process.stdout.write(`Token exchange failed with HTTP ${tokenHttpResponse.status}\n`);
       finishCallback(response, "error");
       return;
     }
-    const { access_token, refresh_token, expires_in, refresh_token_expires_at, id_token } = tokenResponse;
-    if (!access_token || typeof refresh_token !== "string" || !refresh_token
+    const { access_token, refresh_token, expires_in, refresh_token_expires_at, id_token, token_type } = tokenResponse;
+    if (!matchesTokenType(token_type, transaction.dpopPrivateJwk)
+        || !access_token || typeof refresh_token !== "string" || !refresh_token
         || !Number.isSafeInteger(expires_in) || expires_in <= 0
         || !Number.isSafeInteger(refresh_token_expires_at)) {
       throw new Error("Token exchange did not return valid session credentials");
@@ -614,15 +635,17 @@ async function completeAuthorization(request, response, url) {
     const identity = scope.split(/\s+/).includes("openid")
       ? await validateIdToken(id_token, transaction.nonce)
       : undefined;
-    const sessionId = await storeDemoSession({
+    const session = {
       accessToken: access_token,
       refreshToken: refresh_token,
+      dpopPrivateJwk: transaction.dpopPrivateJwk,
       accessExpiresAt: exchangeStartedAt + expires_in,
       refreshExpiresAt: refresh_token_expires_at,
       userId: identity?.sub,
       displayName: typeof identity?.name === "string" ? identity.name : undefined,
-    }, refresh_token_expires_at);
-    const orders = ordersAudience ? await loadOrders(access_token) : undefined;
+    };
+    const sessionId = await storeDemoSession(session, refresh_token_expires_at);
+    const orders = ordersAudience ? await loadOrders(session) : undefined;
     const maxAge = Math.max(0, refresh_token_expires_at - Math.floor(Date.now() / 1000));
     const secure = new URL(redirectUri).protocol === "https:" ? "; Secure" : "";
     const sessionCookie = `${sessionCookieName}=${sessionId}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`;
@@ -694,7 +717,7 @@ const server = createServer((request, response) => {
           page(response, 401, "Session expired", '<a class="button" href="/login">Sign in again</a>');
           return;
         }
-        const orders = ordersAudience ? await loadOrders(session.accessToken) : undefined;
+        const orders = ordersAudience ? await loadOrders(session) : undefined;
         page(response, 200, "Demo account", renderGreeting(session) + renderOrders(orders) + await sessionActions(sessionKey));
         return;
       }

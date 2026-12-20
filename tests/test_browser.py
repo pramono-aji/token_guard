@@ -1,14 +1,12 @@
-import base64
 import hashlib
-import json
 import os
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from joserfc.jwk import ECKey
 from playwright.sync_api import expect, sync_playwright
 from redis import Redis
 
-from test_integration import db
+from test_integration import db, introspect, read_demo_record
 
 
 DEMO = "http://demo-client.integration.test:5000"
@@ -20,28 +18,21 @@ def session_key(prefix, cookie):
     return f"{prefix}:{digest}"
 
 
-def read_session(redis, key):
-    record = json.loads(redis.get(key))
-
-    def decode(field):
-        value = record[field]
-        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-    cipher = AESGCM(base64.b64decode(os.environ["DEMO_SESSION_ENCRYPTION_KEY_B64"]))
-    return json.loads(cipher.decrypt(decode("iv"), decode("ciphertext") + decode("tag"), key.encode()))
-
-
-def test_browser_sign_in_refresh_orders_and_single_click_sign_out(db):
+def test_browser_dpop_sign_in_refresh_orders_and_single_click_sign_out(db):
     with sync_playwright() as playwright, Redis.from_url(os.environ["REDIS_URL"]) as redis:
         browser = playwright.chromium.launch()
         context = browser.new_context()
         context.set_default_timeout(10_000)
         page = context.new_page()
         flow = []
+        authorization = {}
 
         def record(request):
             url = urlsplit(request.url)
             flow.append((request.method, url.netloc, url.path))
+            params = parse_qs(url.query) if url.path == "/authorize" else {}
+            if url.netloc == urlsplit(TOKEN_GUARD).netloc and "dpop_jkt" in params:
+                authorization.update(params)
 
         page.on("request", record)
 
@@ -51,6 +42,12 @@ def test_browser_sign_in_refresh_orders_and_single_click_sign_out(db):
         expect(page.get_by_text("orders:read", exact=True)).to_be_visible()
         assert ("GET", "oidc-provider:3000", "/authorize") in flow
         assert ("GET", urlsplit(TOKEN_GUARD).netloc, "/oidc/callback") in flow
+        state, = authorization["state"]
+        thumbprint, = authorization["dpop_jkt"]
+        pending_key = session_key("tg:demo:oauth", state)
+        pending_jwk = read_demo_record(redis, pending_key)["dpopPrivateJwk"]
+        assert ECKey.import_key(pending_jwk).thumbprint() == thumbprint
+        assert pending_jwk["d"] not in page.content()
         page.get_by_role("button", name="Approve access").click()
         expect(page).to_have_url(DEMO + "/result")
         expect(page.get_by_text("Hi, Integration User", exact=True)).to_be_visible()
@@ -64,7 +61,13 @@ def test_browser_sign_in_refresh_orders_and_single_click_sign_out(db):
         guard_key = session_key("tg:session", sessions["tg_session"]["value"])
         demo_key = session_key("tg:demo:session", sessions["tg_demo_session"]["value"])
         assert redis.exists(guard_key, demo_key) == 2
-        previous_session = read_session(redis, demo_key)
+        assert not redis.exists(pending_key)
+        previous_session = read_demo_record(redis, demo_key)
+        assert previous_session["dpopPrivateJwk"] == pending_jwk
+        assert pending_jwk["d"] not in page.content()
+        details = introspect(previous_session["accessToken"])
+        assert details["token_type"] == "DPoP"
+        assert details["cnf"] == {"jkt": thumbprint}
         original_hash = hashlib.sha256(previous_session["accessToken"].encode("ascii")).digest()
         # Expire the old access token so the next Orders response requires
         # the rotated token and a new request to the resource server.
@@ -83,7 +86,9 @@ def test_browser_sign_in_refresh_orders_and_single_click_sign_out(db):
         expect(page.get_by_text("Hi, Integration User", exact=True)).to_be_visible()
         expect(page.get_by_role("table", name="Orders")).to_contain_text("ORD-1001")
         assert ("POST", urlsplit(DEMO).netloc, "/refresh") in flow
-        rotated = read_session(redis, demo_key)
+        rotated = read_demo_record(redis, demo_key)
+        assert rotated["dpopPrivateJwk"] == pending_jwk
+        assert introspect(rotated["accessToken"])["cnf"] == {"jkt": thumbprint}
         assert rotated["accessToken"] != previous_session["accessToken"]
         assert rotated["refreshToken"] != previous_session["refreshToken"]
         refresh_hash = hashlib.sha256(rotated["refreshToken"].encode("ascii")).digest()
@@ -115,4 +120,7 @@ def test_browser_sign_in_refresh_orders_and_single_click_sign_out(db):
         assert db.execute(
             "SELECT revoke_reason FROM token_families WHERE id = %s", (family,),
         ).fetchone() == ("logout",)
+        assert introspect(rotated["accessToken"]) == {"active": False}
+        assert page.goto(DEMO + "/orders").status == 401
+        expect(page.get_by_role("heading", name="Session expired")).to_be_visible()
         browser.close()

@@ -30,10 +30,17 @@ of the original grant.
 Send `dpop_jkt` to `/authorize` to bind the authorization code to the
 client's public key. At `POST /token`, send a fresh signed proof in the
 `DPoP` header. Its `htu` must match `DPOP_TOKEN_ENDPOINT_URL`, which defaults
-to the configured issuer followed by `/token`. A valid proof issues opaque
+to `TOKEN_GUARD_TOKEN_URL` in Compose and the configured issuer followed by
+`/token` when running Token Guard directly. A valid proof issues opaque
 tokens with `token_type: DPoP`. Refresh requires a fresh proof from the same
 key and returns a new token pair with the same binding. Refresh-token reuse
 revokes the family after Token Guard verifies the key binding.
+
+New demo sign-ins generate a DPoP key on the backend. The backend signs code
+exchange, refresh, and Orders requests with that key. Redis holds the encrypted
+key during sign-in and then with the encrypted demo session. Sign-out removes
+the session and its key. Existing demo sessions can finish using their
+original Bearer tokens.
 
 ### Sign out
 
@@ -77,8 +84,9 @@ and the test provider, so they cover the protocol flow without a Google
 account or a browser.
 
 The Chromium test runs in the same stack with Playwright. It clicks through
-sign-in and consent, uses **Refresh access token** to rotate the token pair,
-and confirms that Orders loads after the original access token expires.
+DPoP sign-in and consent, uses **Refresh access token** to rotate the token pair
+under the same key, and confirms that Orders loads after the original access
+token expires.
 It then verifies that one sign-out click revokes the family and clears both
 browser cookies and Redis sessions. Run it alone with
 `python3 scripts/run_integration.py -k browser`.

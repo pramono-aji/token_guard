@@ -7,9 +7,6 @@ import json
 import os
 import secrets
 import time
-from urllib.parse import urlencode
-
-from joserfc import jwt
 from joserfc.jwk import ECKey
 from psycopg.errors import CheckViolation
 import pytest
@@ -23,34 +20,19 @@ from dpop import (
     validate_dpop_proof,
 )
 from test_integration import (
-    BILLING_AUDIENCE, DEMO, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form, db,
-    digest, introspect, parallel_refresh_responses, refresh, seed_grant, submit_consent,
+    BILLING_AUDIENCE, DEMO, INTEGRATION_TOKEN_URL, ORDERS, ORDERS_AUDIENCE, TG, browser,
+    call, consent_form, db, digest, introspect, parallel_refresh_responses, read_demo_record,
+    refresh, replace_dpop_thumbprints, seed_grant, sign_dpop_proof as sign_proof, submit_consent,
 )
 
 
 TOKEN_URL = "https://guard.example.test/token"
-INTEGRATION_TOKEN_URL = "http://token-guard:3000/token"
 ORDERS_URL = "https://orders.example.test/orders"
 
 
 @pytest.fixture
 def proof_key():
     return ECKey.generate_key("P-256")
-
-
-def sign_proof(key, *, claims=None, headers=None, signer=None):
-    return jwt.encode(
-        {
-            "typ": "dpop+jwt", "alg": "ES256", "jwk": key.as_dict(private=False),
-            **(headers or {}),
-        },
-        {
-            "jti": secrets.token_urlsafe(16), "iat": int(time.time()),
-            "htm": "POST", "htu": TOKEN_URL,
-            **(claims or {}),
-        },
-        signer or key,
-    )
 
 
 def sign_token_proof(key):
@@ -177,17 +159,16 @@ def test_dpop_thumbprint_column_is_nullable_and_validated(db, proof_key):
 ])
 def test_authorize_rejects_invalid_or_repeated_dpop_jkt(browser, thumbprints):
     headers, _ = call(DEMO + "/login", 302, opener=browser)
-    query = urlencode([("dpop_jkt", value) for value in thumbprints])
-    _, body = call(headers["Location"] + "&" + query, 400, opener=browser)
+    _, body = call(replace_dpop_thumbprints(headers["Location"], thumbprints), 400, opener=browser)
     assert json.loads(body)["error"] == "invalid_request"
 
 
 def authorization_code_form(browser, *, thumbprint=None):
-    parameters = {"dpop_jkt": thumbprint} if thumbprint is not None else ()
-    fields, state = consent_form(browser, authorization_parameters=parameters)
+    thumbprints = (thumbprint,) if thumbprint is not None else ()
+    fields, state = consent_form(browser, dpop_thumbprints=thumbprints)
     _, query = submit_consent(browser, fields, state, "approved")
     with Redis.from_url(os.environ["REDIS_URL"]) as redis:
-        pending = json.loads(redis.get("tg:demo:oauth:" + digest(state).hexdigest()))
+        pending = read_demo_record(redis, "tg:demo:oauth:" + digest(state).hexdigest())
     return {
         "grant_type": "authorization_code", "client_id": "integration-demo",
         "code": query["code"][0], "redirect_uri": DEMO + "/callback",

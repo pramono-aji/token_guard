@@ -15,23 +15,26 @@ are initial local-demo policy and can be tuned later.
 `tg:demo:oauth:<sha256(client_state)>`
 
 TTL: 10 minutes. The demo client stores the original state, its PKCE verifier,
-and its OIDC nonce here. The state cookie is HttpOnly and SameSite=Lax and is
-cleared when the callback is handled.
+its OIDC nonce, and its DPoP private key in an AES-256-GCM encrypted record.
+The Redis key is authenticated as additional data. The state cookie is
+HttpOnly and SameSite=Lax and is cleared when the callback is handled.
 
-After Token Guard returns an authorization code, the demo client immediately
-posts it with its PKCE verifier to `/token`.
+After Token Guard returns an authorization code, the demo client consumes the
+pending record and posts the code with its PKCE verifier and a signed DPoP
+proof to `/token`.
 
 ### Demo client session
 
 `tg:demo:session:<sha256(session_id)>`
 
 Expires at the refresh token deadline returned by Token Guard. The demo stores
-the access and refresh tokens, their expiry times, and the validated subject
-(when available) in an AES-256-GCM encrypted record. The record contains a
-version, IV, authentication tag, and ciphertext. The Redis key is authenticated
+the access and refresh tokens, their expiry times, the DPoP private key, and the
+validated subject (when available) in an AES-256-GCM encrypted record. The
+record contains a version, IV, authentication tag, and ciphertext. The Redis key is authenticated
 as additional data. The encryption key lives in the demo server configuration.
 The browser gets the random session ID through the `tg_demo_session` cookie,
-which is HttpOnly, SameSite=Lax, and Secure over HTTPS.
+which is HttpOnly, SameSite=Lax, and Secure over HTTPS. The sign-out callback
+deletes the session record and its private key.
 
 ### Pending authorization
 
