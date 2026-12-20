@@ -1,4 +1,5 @@
 import base64
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
@@ -47,7 +48,16 @@ ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900")
 ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
 REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "604800"))
 TOKEN_FAMILY_TTL_SECONDS = int(os.environ.get("TOKEN_FAMILY_TTL_SECONDS", "2592000"))
-def load_resource_servers() -> dict[bytes, tuple[bytes, str]]:
+
+
+@dataclass(frozen=True)
+class ResourceServer:
+    secret_digest: bytes
+    audience: str
+    dpop_enabled: bool
+
+
+def load_resource_servers() -> dict[bytes, ResourceServer]:
     """Load caller credentials and their allowed audiences from configuration."""
     try:
         entries = json.loads(os.environ.get("RESOURCE_SERVERS_JSON") or "[]")
@@ -66,7 +76,7 @@ def load_resource_servers() -> dict[bytes, tuple[bytes, str]]:
             "client_id": "orders-api", "secret": orders_secret, "audience": orders_audience,
         })
 
-    registry: dict[bytes, tuple[bytes, str]] = {}
+    registry: dict[bytes, ResourceServer] = {}
     audiences: set[str] = set()
     for index, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
@@ -76,6 +86,9 @@ def load_resource_servers() -> dict[bytes, tuple[bytes, str]]:
             raise RuntimeError(f"Resource server entry {index} requires client_id, secret, and audience")
         if ":" in client_id or any(char.isspace() for char in client_id + audience):
             raise RuntimeError(f"Resource server entry {index} has an invalid client ID or audience")
+        dpop_enabled = entry.get("dpop_enabled", client_id == "orders-api")
+        if type(dpop_enabled) is not bool:
+            raise RuntimeError(f"Resource server entry {index} requires a boolean dpop_enabled")
         try:
             caller = client_id.encode("utf-8")
             digest = hashlib.sha256(secret.encode("utf-8")).digest()
@@ -84,7 +97,7 @@ def load_resource_servers() -> dict[bytes, tuple[bytes, str]]:
             raise RuntimeError(f"Resource server entry {index} contains invalid UTF-8") from None
         if caller in registry or audience in audiences:
             raise RuntimeError("Resource server client IDs and audiences must be unique")
-        registry[caller] = digest, audience
+        registry[caller] = ResourceServer(digest, audience, dpop_enabled)
         audiences.add(audience)
     return registry
 
@@ -92,7 +105,7 @@ def load_resource_servers() -> dict[bytes, tuple[bytes, str]]:
 RESOURCE_SERVERS = load_resource_servers()
 
 
-def authenticate_resource_server(authorization: str) -> str | None:
+def authenticate_resource_server(authorization: str) -> ResourceServer | None:
     parts = authorization.split()
     if len(parts) != 2 or parts[0].lower() != "basic":
         return None
@@ -104,18 +117,17 @@ def authenticate_resource_server(authorization: str) -> str | None:
     registration = RESOURCE_SERVERS.get(caller)
     if not separator or registration is None:
         return None
-    expected_digest, audience = registration
-    if hmac.compare_digest(hashlib.sha256(secret).digest(), expected_digest):
-        return audience
+    if hmac.compare_digest(hashlib.sha256(secret).digest(), registration.secret_digest):
+        return registration
     return None
 
 
-def introspect_access_token(token: str, audience: str) -> dict[str, object]:
+def introspect_access_token(token: str, resource_server: ResourceServer) -> dict[str, object]:
     token_hash = hashlib.sha256(token.encode("utf-8")).digest()
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
         row = connection.execute(
             """
-            SELECT f.user_id, f.client_id, a.scopes, a.audiences, a.expires_at
+            SELECT f.user_id, f.client_id, a.scopes, a.audiences, a.expires_at, f.dpop_jkt
             FROM access_tokens AS a
             JOIN token_families AS f ON f.id = a.family_id
             WHERE a.token_hash = %s
@@ -124,23 +136,25 @@ def introspect_access_token(token: str, audience: str) -> dict[str, object]:
               AND a.expires_at > statement_timestamp()
               AND f.expires_at > statement_timestamp()
               AND f.revoked_at IS NULL
-              -- Keep bound tokens inactive until resource servers can check DPoP.
-              AND f.dpop_jkt IS NULL
+              AND (f.dpop_jkt IS NULL OR %s)
             """,
-            (token_hash, audience),
+            (token_hash, resource_server.audience, resource_server.dpop_enabled),
         ).fetchone()
     if row is None:
         return {"active": False}
-    user_id, client_id, scopes, audiences, expires_at = row
-    return {
+    user_id, client_id, scopes, audiences, expires_at, dpop_jkt = row
+    details: dict[str, object] = {
         "active": True,
         "sub": str(user_id),
         "client_id": client_id,
         "scope": " ".join(scopes),
         "aud": audiences,
         "exp": int(expires_at.timestamp()),
-        "token_type": "Bearer",
+        "token_type": "DPoP" if dpop_jkt is not None else "Bearer",
     }
+    if dpop_jkt is not None:
+        details["cnf"] = {"jkt": dpop_jkt}
+    return details
 
 
 def revoke_logout_family(refresh_hash: bytes, client_id: str, user_id: str | None) -> bool:

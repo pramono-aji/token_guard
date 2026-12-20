@@ -1,4 +1,6 @@
+import asyncio
 import base64
+from contextlib import asynccontextmanager
 from http.client import HTTPException as HTTPTransportError
 import json
 import os
@@ -7,6 +9,10 @@ from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_ope
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
+import dpop
 
 
 INTROSPECTION_URL = os.environ.get(
@@ -15,9 +21,23 @@ INTROSPECTION_URL = os.environ.get(
 INTROSPECTION_SECRET = os.environ.get("ORDERS_INTROSPECTION_SECRET", "")
 AUDIENCE = os.environ.get("ORDERS_API_AUDIENCE", "")
 ORDERS_SCOPE = "orders:read"
+ORDERS_API_URL = os.environ.get("ORDERS_API_URL", "http://localhost:3001/orders")
 NO_STORE = {"Cache-Control": "no-store"}
+redis = Redis.from_url(
+    os.environ.get("REDIS_URL", "redis://localhost:6379/0"),
+    socket_connect_timeout=3, socket_timeout=3,
+)
 
-app = FastAPI(title="Orders API", docs_url=None, redoc_url=None, openapi_url=None)
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        yield
+    finally:
+        await redis.aclose()
+
+
+app = FastAPI(title="Orders API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 class RejectRedirects(HTTPRedirectHandler):
@@ -28,30 +48,14 @@ class RejectRedirects(HTTPRedirectHandler):
 introspection_http = build_opener(RejectRedirects())
 
 
-def require_orders_scope(request: Request) -> None:
-    headers = request.headers.getlist("authorization")
-    if not headers:
-        raise HTTPException(
-            401, "Bearer access token required",
-            headers={**NO_STORE, "WWW-Authenticate": "Bearer"},
-        )
-    parts = headers[0].split()
-    invalid_token = HTTPException(
-        401, "Invalid access token",
-        headers={**NO_STORE, "WWW-Authenticate": 'Bearer error="invalid_token"'},
-    )
-    if (
-        len(headers) != 1 or len(parts) != 2 or parts[0].lower() != "bearer"
-        or len(parts[1]) > 4096
-    ):
-        raise invalid_token
+def introspect_access_token(token: str) -> dict[str, object]:
     if not INTROSPECTION_SECRET or not AUDIENCE:
         raise HTTPException(503, "Token validation unavailable", headers=NO_STORE)
 
     credentials = base64.b64encode(f"orders-api:{INTROSPECTION_SECRET}".encode()).decode("ascii")
     check = URLRequest(
         INTROSPECTION_URL,
-        data=urlencode({"token": parts[1], "token_type_hint": "access_token"}).encode("ascii"),
+        data=urlencode({"token": token, "token_type_hint": "access_token"}).encode("ascii"),
         headers={
             "Authorization": f"Basic {credentials}",
             "Content-Type": "application/x-www-form-urlencoded",
@@ -66,19 +70,70 @@ def require_orders_scope(request: Request) -> None:
             raise ValueError("Invalid introspection response")
     except (OSError, ValueError, HTTPTransportError):
         raise HTTPException(503, "Token validation unavailable", headers=NO_STORE) from None
+    return details
 
+
+async def require_orders_scope(request: Request) -> None:
+    headers = request.headers.getlist("authorization")
+    if not headers:
+        raise HTTPException(
+            401, "Bearer access token required",
+            headers={**NO_STORE, "WWW-Authenticate": 'Bearer, DPoP algs="ES256"'},
+        )
+    parts = headers[0].split()
+    scheme = "DPoP" if parts and parts[0].lower() == "dpop" else "Bearer"
+    invalid_token = HTTPException(
+        401, "Invalid access token",
+        headers={**NO_STORE, "WWW-Authenticate": f'{scheme} error="invalid_token"'},
+    )
+    if (
+        len(headers) != 1 or len(parts) != 2 or parts[0].lower() != scheme.lower()
+        or len(parts[1]) > 4096
+    ):
+        raise invalid_token
+
+    token = parts[1]
+    details = await asyncio.to_thread(introspect_access_token, token)
     audiences = details.get("aud")
     if isinstance(audiences, str):
         audiences = [audiences]
     if not details["active"] or not isinstance(audiences, list) or AUDIENCE not in audiences:
         raise invalid_token
+
+    token_type = details.get("token_type")
+    if token_type == "DPoP":
+        if scheme != "DPoP":
+            raise HTTPException(
+                401, "DPoP proof required",
+                headers={**NO_STORE, "WWW-Authenticate": 'DPoP error="invalid_token"'},
+            )
+        confirmation = details.get("cnf")
+        thumbprint = confirmation.get("jkt") if isinstance(confirmation, dict) else None
+        if not isinstance(thumbprint, str) or not dpop.is_thumbprint(thumbprint):
+            raise invalid_token
+        try:
+            proof = dpop.validate_dpop_proof(
+                request.headers.getlist("dpop"), method=request.method, url=ORDERS_API_URL,
+                access_token=token, expected_thumbprint=thumbprint,
+            )
+            await dpop.claim_dpop_proof(redis, proof, receiver="orders-api")
+        except dpop.DPoPProofError:
+            raise HTTPException(
+                401, "Invalid DPoP proof",
+                headers={**NO_STORE, "WWW-Authenticate": 'DPoP error="invalid_dpop_proof"'},
+            ) from None
+        except RedisError:
+            raise HTTPException(503, "Token validation unavailable", headers=NO_STORE) from None
+    elif token_type != "Bearer" or scheme != "Bearer" or "cnf" in details:
+        raise invalid_token
+
     scope = details.get("scope", "")
     if not isinstance(scope, str) or ORDERS_SCOPE not in scope.split():
         raise HTTPException(
             403, "The orders:read scope is required",
             headers={
                 **NO_STORE,
-                "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="orders:read"',
+                "WWW-Authenticate": f'{scheme} error="insufficient_scope", scope="orders:read"',
             },
         )
 

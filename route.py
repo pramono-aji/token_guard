@@ -617,8 +617,10 @@ async def introspect_token(request: Request) -> Response:
     if not oidc.RESOURCE_SERVERS:
         return oidc.oauth_token_error("server_error", "Introspection is not configured", 503)
     authorization = request.headers.getlist("authorization")
-    audience = oidc.authenticate_resource_server(authorization[0]) if len(authorization) == 1 else None
-    if audience is None:
+    resource_server = (
+        oidc.authenticate_resource_server(authorization[0]) if len(authorization) == 1 else None
+    )
+    if resource_server is None:
         return JSONResponse(
             status_code=401,
             content={"error": "invalid_client"},
@@ -644,7 +646,7 @@ async def introspect_token(request: Request) -> Response:
         return oidc.oauth_token_error("invalid_request", "Expected one token and at most one token_type_hint")
 
     try:
-        details = await asyncio.to_thread(oidc.introspect_access_token, tokens[0], audience)
+        details = await asyncio.to_thread(oidc.introspect_access_token, tokens[0], resource_server)
     except psycopg.Error:
         return oidc.oauth_token_error("server_error", "Introspection service unavailable", 503)
     return JSONResponse(content=details, headers={"Cache-Control": "no-store"})

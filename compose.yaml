@@ -59,6 +59,8 @@ services:
       TOKEN_GUARD_INTROSPECTION_URL: ${TOKEN_GUARD_INTROSPECTION_URL:-http://token-guard:3000/introspect}
       ORDERS_INTROSPECTION_SECRET: ${ORDERS_INTROSPECTION_SECRET:-}
       ORDERS_API_AUDIENCE: ${ORDERS_API_AUDIENCE:-}
+      ORDERS_API_URL: ${ORDERS_API_URL:-http://orders-api:3000/orders}
+      REDIS_URL: ${REDIS_URL}
     depends_on:
       token-guard:
         condition: service_healthy

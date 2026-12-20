@@ -33,8 +33,7 @@ client's public key. At `POST /token`, send a fresh signed proof in the
 to the configured issuer followed by `/token`. A valid proof issues opaque
 tokens with `token_type: DPoP`. Refresh requires a fresh proof from the same
 key and returns a new token pair with the same binding. Refresh-token reuse
-revokes the family after Token Guard verifies the key binding. Orders access
-for bound tokens stays disabled until Orders validates DPoP proofs.
+revokes the family after Token Guard verifies the key binding.
 
 ### Sign out
 
@@ -87,9 +86,14 @@ browser cookies and Redis sessions. Run it alone with
 ### Protected Orders API
 
 The separate `orders-api` service serves `GET /orders` on the Compose network.
-It calls Token Guard's `POST /introspect` for each Bearer token and requires
+It calls Token Guard's `POST /introspect` for each access token and requires
 `orders:read` before serving mock orders. The demo requests `ORDERS_API_AUDIENCE`
 as its OAuth resource and shows the orders after sign-in.
+
+For a bound token, send `Authorization: DPoP <access_token>` and a fresh signed
+`DPoP` proof for `GET` at the configured `ORDERS_API_URL`. Orders checks the
+proof against the token hash and the `cnf.jkt` from introspection, and uses
+Redis to reject repeated proofs. Orders rejects a bound token sent as Bearer.
 
 Each resource server sends its HTTP Basic credentials and a form-encoded
 `token` field to `/introspect`. Token Guard checks the caller's registered
@@ -108,3 +112,9 @@ RESOURCE_SERVERS_JSON='[{"client_id":"billing-api","secret":"replace-with-a-rand
 Pass the matching credentials to the new API. Add its audience to
 `OAUTH_ALLOWED_RESOURCES` and allow the appropriate scopes so OAuth clients
 can request them. Use HTTPS for introspection outside the local Compose network.
+
+The built-in Orders registration enables DPoP by default. For other registered
+APIs, set `"dpop_enabled": true` after the API validates proofs and rejects
+bound tokens sent as Bearer. Introspection returns `token_type: DPoP` and
+`cnf.jkt` for active bound tokens only to a DPoP-enabled caller with a matching
+audience. Other callers receive `active: false` for those tokens.

@@ -59,7 +59,9 @@ services:
       TOKEN_GUARD_ISSUER: http://token-guard:3000
       ORDERS_API_AUDIENCE: https://orders.example.test
       ORDERS_INTROSPECTION_SECRET: integration-orders-only
-      RESOURCE_SERVERS_JSON: '[{"client_id":"billing-api","secret":"integration-billing-only","audience":"https://billing.example.test"}]'
+      RESOURCE_SERVERS_JSON: >-
+        [{"client_id":"billing-api","secret":"integration-billing-only","audience":"https://billing.example.test"},
+         {"client_id":"inventory-api","secret":"integration-inventory-only","audience":"https://inventory.example.test","dpop_enabled":true}]
     networks:
       default:
         aliases:
@@ -82,6 +84,8 @@ services:
       TOKEN_GUARD_INTROSPECTION_URL: http://token-guard:3000/introspect
       ORDERS_API_AUDIENCE: https://orders.example.test
       ORDERS_INTROSPECTION_SECRET: integration-orders-only
+      ORDERS_API_URL: http://orders-api:3000/orders
+      REDIS_URL: redis://redis:6379/0
     depends_on:
       token-guard:
         condition: service_healthy

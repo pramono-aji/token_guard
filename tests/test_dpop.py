@@ -23,8 +23,8 @@ from dpop import (
     validate_dpop_proof,
 )
 from test_integration import (
-    DEMO, ORDERS, TG, browser, call, consent_form, db, digest, introspect, refresh,
-    parallel_refresh_responses, seed_grant, submit_consent,
+    BILLING_AUDIENCE, DEMO, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form, db,
+    digest, introspect, parallel_refresh_responses, refresh, seed_grant, submit_consent,
 )
 
 
@@ -55,6 +55,14 @@ def sign_proof(key, *, claims=None, headers=None, signer=None):
 
 def sign_token_proof(key):
     return sign_proof(key, claims={"htu": INTEGRATION_TOKEN_URL})
+
+
+def sign_orders_proof(key, token, **claims):
+    return sign_proof(key, claims={
+        "htm": "GET", "htu": ORDERS + "/orders",
+        "ath": base64.urlsafe_b64encode(digest(token).digest()).rstrip(b"=").decode("ascii"),
+        **claims,
+    })
 
 
 def test_dpop_proof_validates_request_and_computes_thumbprint(proof_key):
@@ -227,8 +235,6 @@ def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
     assert json.loads(body)["error"] == "invalid_grant"
     assert refresh(tokens["refresh_token"], 400)["error"] == "invalid_grant"
     assert refresh(tokens["refresh_token"], 400, proof=fresh_proof)["error"] == "invalid_dpop_proof"
-    assert introspect(tokens["access_token"]) == {"active": False}
-    call(ORDERS + "/orders", 401, headers={"Authorization": f"Bearer {tokens['access_token']}"})
 
 
 def test_valid_proof_binds_tokens_even_when_code_has_no_dpop_jkt(browser, proof_key):
@@ -238,14 +244,14 @@ def test_valid_proof_binds_tokens_even_when_code_has_no_dpop_jkt(browser, proof_
     assert json.loads(body)["token_type"] == "DPoP"
 
 
-def issue_bound_refresh_token(browser, key):
+def issue_bound_tokens(browser, key):
     form = authorization_code_form(browser, thumbprint=key.thumbprint())
     _, body = call(TG + "/token", 200, form, {"DPoP": sign_token_proof(key)})
-    return json.loads(body)["refresh_token"]
+    return json.loads(body)
 
 
 def test_dpop_refresh_requires_fresh_proof_from_bound_key(browser, proof_key):
-    original = issue_bound_refresh_token(browser, proof_key)
+    original = issue_bound_tokens(browser, proof_key)["refresh_token"]
     wrong_key = ECKey.generate_key("P-256")
     assert refresh(original, 400)["error"] == "invalid_grant"
     assert refresh(original, 400, proof=sign_token_proof(wrong_key))["error"] == "invalid_grant"
@@ -265,7 +271,7 @@ def test_dpop_refresh_requires_fresh_proof_from_bound_key(browser, proof_key):
 
 
 def test_concurrent_dpop_refresh_allows_only_one_success(browser, db, proof_key):
-    original = issue_bound_refresh_token(browser, proof_key)
+    original = issue_bound_tokens(browser, proof_key)["refresh_token"]
     request_count = 100
     proofs = [sign_token_proof(proof_key) for _ in range(request_count)]
     responses = parallel_refresh_responses(original, proofs)
@@ -288,3 +294,94 @@ def test_concurrent_dpop_refresh_allows_only_one_success(browser, db, proof_key)
         ),
     ).fetchone() == (proof_key.thumbprint(), "refresh_token_reuse", True)
     assert refresh(winner["refresh_token"], 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
+
+
+def test_dpop_orders_accepts_fresh_proofs_until_family_revocation(browser, proof_key):
+    tokens = issue_bound_tokens(browser, proof_key)
+    access, original_refresh = tokens["access_token"], tokens["refresh_token"]
+    details = introspect(access)
+    assert details["active"] is True
+    assert details["token_type"] == "DPoP"
+    assert details["cnf"] == {"jkt": proof_key.thumbprint()}
+    assert details["aud"] == [ORDERS_AUDIENCE]
+
+    headers = {"Authorization": f"DPoP {access}", "DPoP": sign_orders_proof(proof_key, access)}
+    _, body = call(ORDERS + "/orders", 200, headers=headers)
+    assert json.loads(body)["orders"][0]["id"] == "ORD-1001"
+    rejected, _ = call(ORDERS + "/orders", 401, headers=headers)
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_dpop_proof"'
+
+    rotated = refresh(original_refresh, 200, proof=sign_token_proof(proof_key))
+    access = rotated["access_token"]
+    assert introspect(access)["cnf"] == {"jkt": proof_key.thumbprint()}
+    headers = {"Authorization": f"DPoP {access}", "DPoP": sign_orders_proof(proof_key, access)}
+    call(ORDERS + "/orders", 200, headers=headers)
+
+    assert refresh(original_refresh, 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
+    assert introspect(access) == {"active": False}
+    headers["DPoP"] = sign_orders_proof(proof_key, access)
+    rejected, _ = call(ORDERS + "/orders", 401, headers=headers)
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
+
+
+def test_dpop_orders_rejects_bearer_scheme_and_invalid_proofs(browser, proof_key):
+    token = issue_bound_tokens(browser, proof_key)["access_token"]
+    bearer = {"Authorization": f"Bearer {token}"}
+    rejected, _ = call(ORDERS + "/orders", 401, headers=bearer)
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
+    call(ORDERS + "/orders", 401, headers={**bearer, "DPoP": sign_orders_proof(proof_key, token)})
+
+    headers = {"Authorization": f"DPoP {token}"}
+    wrong_proofs = [
+        {},
+        {"DPoP": sign_orders_proof(ECKey.generate_key("P-256"), token)},
+        {"DPoP": sign_orders_proof(proof_key, "another-token")},
+        {"DPoP": sign_orders_proof(proof_key, token, htm="POST")},
+        {"DPoP": sign_orders_proof(proof_key, token, htu=ORDERS + "/another-path")},
+        {"DPoP": sign_orders_proof(proof_key, token, iat=int(time.time()) - 120)},
+    ]
+    for candidate in wrong_proofs:
+        rejected, _ = call(ORDERS + "/orders", 401, headers={**headers, **candidate})
+        assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_dpop_proof"'
+    call(ORDERS + "/orders", 200, headers={**headers, "DPoP": sign_orders_proof(proof_key, token)})
+
+
+def test_orders_does_not_treat_bearer_token_as_dpop(db, proof_key):
+    _, _, token, _ = seed_grant(db)
+    details = introspect(token)
+    assert details["token_type"] == "Bearer"
+    assert "cnf" not in details
+    headers = {"Authorization": f"DPoP {token}", "DPoP": sign_orders_proof(proof_key, token)}
+    rejected, _ = call(ORDERS + "/orders", 401, headers=headers)
+    assert rejected["WWW-Authenticate"] == 'DPoP error="invalid_token"'
+    call(ORDERS + "/orders", 200, headers={"Authorization": f"Bearer {token}"})
+
+
+@pytest.mark.parametrize(("expire_access_token", "expected_status"), [(False, 403), (True, 401)])
+def test_dpop_orders_enforces_scope_and_expiry(db, proof_key, expire_access_token, expected_status):
+    scope = "orders:read" if expire_access_token else "profile"
+    _, family, token, _ = seed_grant(db, scope=scope)
+    db.execute("UPDATE token_families SET dpop_jkt = %s WHERE id = %s", (proof_key.thumbprint(), family))
+    if expire_access_token:
+        db.execute(
+            """UPDATE access_tokens SET expires_at = issued_at + interval '1 microsecond'
+               WHERE family_id = %s""",
+            (family,),
+        )
+        assert introspect(token) == {"active": False}
+    headers = {"Authorization": f"DPoP {token}", "DPoP": sign_orders_proof(proof_key, token)}
+    call(ORDERS + "/orders", expected_status, headers=headers)
+
+
+def test_introspection_requires_audience_match_and_dpop_capable_resource_server(db, proof_key):
+    _, family, token, _ = seed_grant(db, audience=BILLING_AUDIENCE)
+    db.execute("UPDATE token_families SET dpop_jkt = %s WHERE id = %s", (proof_key.thumbprint(), family))
+    assert introspect(token, "billing-api", "integration-billing-only") == {"active": False}
+
+    _, family, token, _ = seed_grant(db, audience="https://inventory.example.test")
+    db.execute("UPDATE token_families SET dpop_jkt = %s WHERE id = %s", (proof_key.thumbprint(), family))
+    assert introspect(token) == {"active": False}
+    details = introspect(token, "inventory-api", "integration-inventory-only")
+    assert details["active"] is True
+    assert details["token_type"] == "DPoP"
+    assert details["cnf"] == {"jkt": proof_key.thumbprint()}

@@ -150,6 +150,7 @@ stores a marker for 65 seconds, covering the 60-second proof age limit and five
 seconds of future clock tolerance. Redis errors prevent reservation.
 Token Guard uses the receiver `token-guard` for both code exchange and refresh,
 so a proof already used for either grant cannot be reused at `/token`.
+The Orders API uses the receiver `orders-api` for protected resource requests.
 
 ## Completion and expiry
 
