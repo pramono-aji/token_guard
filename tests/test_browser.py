@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,7 +19,7 @@ def session_key(prefix, cookie):
     return f"{prefix}:{digest}"
 
 
-def test_browser_dpop_sign_in_refresh_recovery_and_single_click_sign_out(db):
+def test_browser_dpop_refresh_retry_reuse_recovery_and_single_click_sign_out(db):
     with sync_playwright() as playwright, Redis.from_url(os.environ["REDIS_URL"]) as redis:
         browser = playwright.chromium.launch()
         context = browser.new_context()
@@ -80,12 +81,26 @@ def test_browser_dpop_sign_in_refresh_recovery_and_single_click_sign_out(db):
             (original_hash,),
         ).fetchone()
 
+        fault_key = "tg:test:drop-refresh:" + digest(previous_session["refreshToken"]).hexdigest()
+        with redis.pipeline() as pipeline:
+            pipeline.rpush(fault_key, "armed").expire(fault_key, 60).execute()
+
         flow.clear()
         page.get_by_role("button", name="Refresh access token", exact=True).click()
         expect(page).to_have_url(DEMO + "/orders")
         expect(page.get_by_text("Hi, Integration User", exact=True)).to_be_visible()
         expect(page.get_by_role("table", name="Orders")).to_contain_text("ORD-1001")
-        assert ("POST", urlsplit(DEMO).netloc, "/refresh") in flow
+        assert flow.count(("POST", urlsplit(DEMO).netloc, "/refresh")) == 1
+        marker, first_payload, retry_payload = redis.lrange(fault_key, 0, -1)
+        assert marker == b"armed"
+        first_attempt, retry_attempt = json.loads(first_payload), json.loads(retry_payload)
+        assert first_attempt["retry_id_hash"] == retry_attempt["retry_id_hash"]
+        assert first_attempt["proof_hash"] != retry_attempt["proof_hash"]
+        redis.delete(fault_key)
+
+        demo_cookie = next(cookie for cookie in context.cookies(DEMO) if cookie["name"] == "tg_demo_session")
+        assert demo_cookie["value"] == sessions["tg_demo_session"]["value"]
+        assert redis.exists(guard_key, demo_key) == 2
         rotated = read_demo_record(redis, demo_key)
         assert rotated["dpopPrivateJwk"] == pending_jwk
         assert introspect(rotated["accessToken"])["cnf"] == {"jkt": thumbprint}
@@ -103,9 +118,11 @@ def test_browser_dpop_sign_in_refresh_recovery_and_single_click_sign_out(db):
         ).fetchall() == [(True, True)]
         access_hash = hashlib.sha256(rotated["accessToken"].encode("ascii")).digest()
         assert db.execute(
-            "SELECT family_id FROM access_tokens WHERE token_hash = %s AND expires_at > now()",
+            """SELECT f.id, f.revoked_at
+               FROM access_tokens AS a JOIN token_families AS f ON f.id = a.family_id
+               WHERE a.token_hash = %s AND a.expires_at > now()""",
             (access_hash,),
-        ).fetchone() == (family,)
+        ).fetchone() == (family, None)
 
         # Exercise the real reuse check with the test session's bound key and a fresh proof.
         proof = sign_token_proof(ECKey.import_key(pending_jwk))
