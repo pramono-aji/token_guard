@@ -7,7 +7,8 @@ import json
 import os
 import secrets
 import time
-from joserfc.jwk import ECKey
+
+from joserfc.jwk import ECKey, OctKey
 from psycopg.errors import CheckViolation, NotNullViolation
 import pytest
 from redis import Redis
@@ -67,6 +68,23 @@ def test_dpop_rejects_proofs_outside_acceptance_window(proof_key, offset):
 def test_dpop_rejects_a_signature_from_another_key(proof_key):
     signed = sign_proof(proof_key, signer=ECKey.generate_key("P-256"))
     with pytest.raises(DPoPProofError, match="signature"):
+        validate_dpop_proof([signed], method="POST", url=TOKEN_URL)
+
+
+def test_dpop_rejects_unsigned_none_algorithm(proof_key):
+    header = {"typ": "dpop+jwt", "alg": "none", "jwk": proof_key.as_dict(private=False)}
+    encoded_header = base64.urlsafe_b64encode(json.dumps(header).encode("utf-8")).rstrip(b"=").decode("ascii")
+    _, encoded_claims, _ = sign_proof(proof_key).split(".")
+    unsigned = f"{encoded_header}.{encoded_claims}."
+
+    with pytest.raises(DPoPProofError):
+        validate_dpop_proof([unsigned], method="POST", url=TOKEN_URL)
+
+
+def test_dpop_rejects_hs256_algorithm(proof_key):
+    signed = sign_proof(proof_key, headers={"alg": "HS256"}, signer=OctKey.generate_key(256))
+
+    with pytest.raises(DPoPProofError):
         validate_dpop_proof([signed], method="POST", url=TOKEN_URL)
 
 
