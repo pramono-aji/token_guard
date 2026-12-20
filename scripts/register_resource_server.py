@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+from urllib.parse import urlsplit
 
 import psycopg
 
@@ -20,6 +21,18 @@ def main() -> None:
         char.isspace() for char in args.client_id + args.audience
     ) or not args.audience:
         parser.error("A client ID, audience, and nonempty secret environment variable are required")
+    try:
+        audience_uri = urlsplit(args.audience)
+        valid_audience = (
+            bool(audience_uri.scheme)
+            and "#" not in args.audience
+            and bool(audience_uri.netloc or audience_uri.path)
+            and (audience_uri.scheme not in {"http", "https"} or bool(audience_uri.hostname))
+        )
+    except ValueError:
+        valid_audience = False
+    if not valid_audience:
+        parser.error("Audience must be an absolute URI without a fragment")
     if any(not scope or any(char.isspace() for char in scope) for scope in args.scope):
         parser.error("Scopes must be nonempty without whitespace")
     with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=10) as connection:

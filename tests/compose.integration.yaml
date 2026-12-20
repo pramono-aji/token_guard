@@ -54,6 +54,7 @@ services:
       TOKEN_GUARD_PRIVATE_KEY_B64: ${INTEGRATION_SIGNING_KEY_B64:?Use scripts/run_integration.py}
       TOKEN_GUARD_KEY_ID: integration-key
       TOKEN_GUARD_ISSUER: http://token-guard:3000
+      PAIRWISE_SUBJECT_KEY_B64: ${INTEGRATION_PAIRWISE_SUBJECT_KEY_B64:?Use scripts/run_integration.py}
       ORDERS_API_URL: http://orders-api:3000/orders
     networks:
       default:

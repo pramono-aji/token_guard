@@ -20,6 +20,7 @@ def session_key(prefix, cookie):
 
 
 def test_browser_dpop_refresh_retry_reuse_recovery_and_single_click_sign_out(db):
+    db.execute("DELETE FROM consent_decisions WHERE client_id = 'integration-demo'")
     with sync_playwright() as playwright, Redis.from_url(os.environ["REDIS_URL"]) as redis:
         browser = playwright.chromium.launch()
         context = browser.new_context()
@@ -143,13 +144,13 @@ def test_browser_dpop_refresh_retry_reuse_recovery_and_single_click_sign_out(db)
         assert not redis.exists(demo_key)
         assert redis.exists(guard_key)
 
+        flow.clear()
         authorization.clear()
         page.get_by_role("link", name="Sign in again", exact=True).click()
-        expect(page.get_by_role("heading", name="Review access")).to_be_visible()
+        expect(page).to_have_url(DEMO + "/result")
         recovery_thumbprint, = authorization["dpop_jkt"]
         assert recovery_thumbprint != thumbprint
-        page.get_by_role("button", name="Approve access").click()
-        expect(page).to_have_url(DEMO + "/result")
+        assert ("GET", urlsplit(TOKEN_GUARD).netloc, "/consent") not in flow
         expect(page.get_by_text("Hi, Integration User", exact=True)).to_be_visible()
         expect(page.get_by_role("table", name="Orders")).to_contain_text("ORD-1001")
 

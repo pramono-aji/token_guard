@@ -57,19 +57,44 @@ REFRESH_RETRY_GRACE_SECONDS = 15
 DPOP_TOKEN_NONCE_TTL_SECONDS = 60
 
 
+@lru_cache(maxsize=1)
+def pairwise_subject_key() -> bytes:
+    encoded = os.environ.get("PAIRWISE_SUBJECT_KEY_B64", "")
+    try:
+        key = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise RuntimeError("PAIRWISE_SUBJECT_KEY_B64 must be base64-encoded") from error
+    if len(key) != 32:
+        raise RuntimeError("PAIRWISE_SUBJECT_KEY_B64 must contain 32 bytes")
+    return key
+
+
+def pairwise_resource_subject(user_id: UUID, audience: str) -> str:
+    audience_bytes = audience.encode("utf-8")
+    message = len(audience_bytes).to_bytes(4, "big") + audience_bytes + user_id.bytes
+    digest = hmac.new(pairwise_subject_key(), message, hashlib.sha256).digest()
+    return "rs_" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
 @dataclass(frozen=True)
 class ResourceServer:
     audience: str
     dpop_enabled: bool
+    allowed_scopes: frozenset[str]
 
 
-def resource_scopes_permitted(scopes: list[str], resources: list[str]) -> bool:
+def resource_scopes_permitted(
+    scopes: list[str], resources: list[str], connection: psycopg.Connection | None = None
+) -> bool:
     """Require each API scope to belong to a requested, enabled resource."""
-    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
-        rows = connection.execute(
-            "SELECT audience, allowed_scopes FROM resource_servers WHERE enabled AND audience = ANY(%s)",
-            (resources,),
-        ).fetchall()
+    if connection is None:
+        with psycopg.connect(DATABASE_URL, connect_timeout=10) as own_connection:
+            return resource_scopes_permitted(scopes, resources, own_connection)
+    rows = connection.execute(
+        """SELECT audience, allowed_scopes FROM resource_servers
+           WHERE enabled AND audience = ANY(%s) FOR SHARE""",
+        (resources,),
+    ).fetchall()
     if len(rows) != len(set(resources)):
         return False
     api_scopes = set(scopes) - IDENTITY_SCOPES
@@ -94,12 +119,12 @@ def authenticate_resource_server(authorization: str) -> ResourceServer | None:
         return None
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
         row = connection.execute(
-            """SELECT secret_hash, audience, dpop_enabled FROM resource_servers
+            """SELECT secret_hash, audience, dpop_enabled, allowed_scopes FROM resource_servers
                WHERE client_id = %s AND enabled""", (client_id,),
         ).fetchone()
     if row is None or not hmac.compare_digest(hashlib.sha256(secret).digest(), bytes(row[0])):
         return None
-    return ResourceServer(row[1], row[2])
+    return ResourceServer(row[1], row[2], frozenset(row[3]))
 
 
 def introspect_access_token(token: str, resource_server: ResourceServer) -> dict[str, object]:
@@ -109,7 +134,7 @@ def introspect_access_token(token: str, resource_server: ResourceServer) -> dict
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
         row = connection.execute(
             """
-            SELECT f.user_id, f.client_id, a.scopes, a.audiences, a.expires_at, f.dpop_jkt
+            SELECT f.user_id, f.client_id, a.scopes, a.expires_at, f.dpop_jkt
             FROM access_tokens AS a
             JOIN token_families AS f ON f.id = a.family_id
             JOIN oauth_clients AS c ON c.client_id = f.client_id
@@ -126,13 +151,13 @@ def introspect_access_token(token: str, resource_server: ResourceServer) -> dict
         ).fetchone()
     if row is None:
         return {"active": False}
-    user_id, client_id, scopes, audiences, expires_at, dpop_jkt = row
+    user_id, client_id, scopes, expires_at, dpop_jkt = row
     return {
         "active": True,
-        "sub": str(user_id),
+        "sub": pairwise_resource_subject(user_id, resource_server.audience),
         "client_id": client_id,
-        "scope": " ".join(scopes),
-        "aud": audiences,
+        "scope": " ".join(scope for scope in scopes if scope in resource_server.allowed_scopes),
+        "aud": [resource_server.audience],
         "exp": int(expires_at.timestamp()),
         "token_type": "DPoP",
         "cnf": {"jkt": dpop_jkt},
@@ -477,6 +502,8 @@ def rotate_refresh_token(
             return None
         if expires_at <= now:
             return None
+        if not resource_scopes_permitted(scopes, resources, connection):
+            return None
 
         access_scopes = requested_scopes or scopes
         if not set(access_scopes).issubset(scopes):
@@ -577,6 +604,42 @@ def save_consent_decision(
                 requested_resources if approved else [],
             ),
         )
+
+
+def has_reusable_consent(user_id: str, pending: dict[str, object]) -> bool:
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        row = connection.execute(
+            """SELECT decision, granted_scopes, granted_resources
+               FROM consent_decisions WHERE user_id = %s AND client_id = %s
+               ORDER BY decided_at DESC, id DESC LIMIT 1""",
+            (UUID(user_id), pending["client_id"]),
+        ).fetchone()
+    return bool(
+        row and row[0] == "approved"
+        and set(pending["requested_scopes"]).issubset(row[1])
+        and set(pending["requested_resources"]).issubset(row[2])
+    )
+
+
+async def issue_authorization_code(
+    redis: Redis, pending: dict[str, object], user_id: str, ttl_seconds: int
+) -> tuple[str, str] | None:
+    code = secrets.token_urlsafe(32)
+    code_key = hashlib.sha256(code.encode("ascii")).hexdigest()
+    payload = {
+        "client_id": pending.get("client_id"),
+        "redirect_uri": pending.get("redirect_uri"),
+        "user_id": user_id,
+        "code_challenge": pending.get("code_challenge"),
+        "code_challenge_method": pending.get("code_challenge_method"),
+        "granted_scopes": pending.get("requested_scopes", []),
+        "granted_resources": pending.get("requested_resources", []),
+        "nonce": pending.get("nonce"),
+        "dpop_jkt": pending.get("dpop_jkt"),
+        "issued_at": int(time.time()),
+    }
+    stored = await redis.set(f"tg:code:{code_key}", json.dumps(payload), ex=ttl_seconds, nx=True)
+    return (code, code_key) if stored else None
 
 
 def clear_authorization_flow_cookie(response: Response) -> None:

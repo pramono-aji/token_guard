@@ -45,6 +45,7 @@ refresh_retry_cache = SyncRedis.from_url(REDIS_URL, socket_connect_timeout=2, so
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    oidc.pairwise_subject_key()
     apply_migrations()
     await redis.ping()
     try:
@@ -227,6 +228,34 @@ async def authorize(request: Request) -> Response:
         return login
 
     pending["user_id"] = user_id
+    try:
+        reuse_consent = await asyncio.to_thread(oidc.has_reusable_consent, user_id, pending)
+    except (psycopg.Error, ValueError, KeyError, TypeError):
+        return oidc.authorization_error("server_error", "Consent service unavailable", 503)
+    if reuse_consent:
+        try:
+            locked = await redis.set(
+                f"tg:consent-submit:{request_id}", secrets.token_urlsafe(16),
+                ex=AUTHORIZATION_REQUEST_TTL_SECONDS, nx=True,
+            )
+            if not locked:
+                return oidc.authorization_error("invalid_request", "Authorization was already completed", 409)
+            issued = await oidc.issue_authorization_code(
+                redis, pending, user_id, AUTHORIZATION_CODE_TTL_SECONDS
+            )
+            if not issued:
+                return oidc.authorization_error("server_error", "Could not issue authorization code", 503)
+            await redis.delete(
+                f"tg:authz:{request_id}", f"tg:browser-flow:{flow_key}",
+            )
+        except RedisError:
+            return oidc.authorization_error("server_error", "Authorization service unavailable", 503)
+        redirect = oidc.consent_redirect(
+            str(pending["redirect_uri"]),
+            {"code": issued[0], "state": str(pending["client_state"])},
+        )
+        oidc.clear_authorization_flow_cookie(redirect)
+        return redirect
     try:
         await redis.set(
             f"tg:authz:{request_id}",
@@ -440,33 +469,15 @@ async def submit_consent(request: Request) -> Response:
     authorization_code = None
     authorization_code_key = None
     if decision == "approved":
-        authorization_code = secrets.token_urlsafe(32)
-        authorization_code_key = hashlib.sha256(
-            authorization_code.encode("ascii")
-        ).hexdigest()
-        code_payload = {
-            "client_id": pending.get("client_id"),
-            "redirect_uri": pending.get("redirect_uri"),
-            "user_id": user_id,
-            "code_challenge": pending.get("code_challenge"),
-            "code_challenge_method": pending.get("code_challenge_method"),
-            "granted_scopes": pending.get("requested_scopes", []),
-            "granted_resources": pending.get("requested_resources", []),
-            "nonce": pending.get("nonce"),
-            "dpop_jkt": pending.get("dpop_jkt"),
-            "issued_at": int(time.time()),
-        }
         try:
-            stored = await redis.set(
-                f"tg:code:{authorization_code_key}",
-                json.dumps(code_payload),
-                ex=AUTHORIZATION_CODE_TTL_SECONDS,
-                nx=True,
+            issued = await oidc.issue_authorization_code(
+                redis, pending, user_id, AUTHORIZATION_CODE_TTL_SECONDS
             )
         except RedisError:
             return oidc.authorization_error("server_error", "Authorization service unavailable", 503)
-        if not stored:
+        if not issued:
             return oidc.authorization_error("server_error", "Could not issue authorization code", 503)
+        authorization_code, authorization_code_key = issued
 
     try:
         await asyncio.to_thread(oidc.save_consent_decision, user_id, pending, decision)
@@ -637,6 +648,14 @@ async def exchange_token(request: Request) -> Response:
         or (nonce is not None and not isinstance(nonce, str))
     ):
         return oidc.oauth_token_error("invalid_grant", "Authorization code data is invalid")
+    try:
+        permitted = await asyncio.to_thread(
+            oidc.resource_scopes_permitted, granted_scopes, granted_resources
+        )
+    except psycopg.Error:
+        return oidc.oauth_token_error("server_error", "Resource registry unavailable", 503)
+    if not permitted:
+        return oidc.oauth_token_error("invalid_grant", "Resource registration changed")
 
     now = int(time.time())
     scopes = set(granted_scopes)

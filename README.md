@@ -34,6 +34,10 @@ short-lived opaque access token, a refresh token, and a signed ID token when
 The demo stores the access and refresh tokens encrypted in Redis until the
 refresh token expires. Its session cookie contains only a random session ID.
 The result page still displays the returned token values once.
+Token Guard records explicit consent decisions per user and client. A later
+authorization skips the consent page when the latest approval covers all
+requested scopes and resources; expanded access or a later denial prompts
+again. Each authorization still receives a fresh one-use code.
 
 Token Guard signs ID tokens with RS256 and publishes the public signing key at
 `/.well-known/jwks.json`. Before displaying a successful result, the demo
@@ -148,6 +152,19 @@ Each resource-server registration also lists its API scopes. Token Guard accepts
 an API scope at `/authorize` only when a requested, enabled resource server
 allows it. Identity scopes (`openid`, `profile`, and `email`) do not require an
 API resource. Token Guard checks this policy again before issuing a code.
+It also checks at authorization-code exchange, so a policy change after
+approval cannot create a token family with removed resource access.
+Refresh rotation checks the family's scopes and resources against current
+resource registrations before consuming an unused refresh token. Policy
+rejection leaves the family and token available if access is restored.
+Introspection returns only the token scopes registered for the calling resource
+server, so a token for both Orders and Billing exposes only the relevant scope
+to each API.
+Introspection derives a stable, audience-specific `sub` instead of exposing the
+internal user UUID. Keep `PAIRWISE_SUBJECT_KEY_B64` stable across deployments;
+changing it changes the identifiers seen by resource servers.
+For multi-audience tokens, introspection reports only the calling resource
+server's audience in `aud`.
 
 For a bound token, send `Authorization: DPoP <access_token>` and a fresh signed
 `DPoP` proof for `GET` at the configured `ORDERS_API_URL`. Orders checks the
@@ -177,6 +194,7 @@ the Token Guard image. Pass the same secret and audience to the new API. Add
 its audience and scopes to the intended `oauth_clients` registration if that
 client should be able to request them. Use HTTPS for introspection outside the
 local Compose network.
+The registration command requires an absolute audience URI without a fragment.
 
 New registrations enable DPoP by default. Introspection returns `token_type: DPoP` and
 `cnf.jkt` for active bound tokens only to a DPoP-enabled caller with a matching

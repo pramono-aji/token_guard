@@ -8,6 +8,8 @@ import json
 import os
 import re
 import secrets
+import subprocess
+import sys
 from threading import Barrier
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit
@@ -219,6 +221,27 @@ def test_refresh_rotation_and_family_revocation(db, proof_key):
     assert refresh(tokens["refresh_token"], 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
 
 
+@pytest.mark.parametrize("policy_change", ["remove_scope", "disable_resource"])
+def test_refresh_rejects_changed_resource_policy_without_consuming_token(db, proof_key, policy_change):
+    _, family, _, refresh_token = seed_grant(db, proof_key)
+    nonce = token_nonce(proof_key)
+    try:
+        if policy_change == "remove_scope":
+            db.execute("UPDATE resource_servers SET allowed_scopes = '{}' WHERE client_id = 'orders-api'")
+        else:
+            db.execute("UPDATE resource_servers SET enabled = FALSE WHERE client_id = 'orders-api'")
+        assert refresh(refresh_token, 400, proof=sign_token_proof(proof_key, nonce=nonce))["error"] == "invalid_grant"
+        assert db.execute(
+            "SELECT revoked_at, revoke_reason FROM token_families WHERE id = %s", (family,)
+        ).fetchone() == (None, None)
+        assert db.execute(
+            "SELECT consumed_at FROM refresh_tokens WHERE token_hash = %s", (digest(refresh_token).digest(),)
+        ).fetchone() == (None,)
+    finally:
+        db.execute("UPDATE resource_servers SET allowed_scopes = '{orders:read}', enabled = TRUE WHERE client_id = 'orders-api'")
+    assert refresh(refresh_token, 200, proof=sign_token_proof(proof_key, nonce=nonce))["token_type"] == "DPoP"
+
+
 def parallel_refresh_responses(token, proofs):
     request_count = len(proofs)
     start = Barrier(request_count, timeout=10)
@@ -245,6 +268,28 @@ def test_resource_servers_are_isolated_by_audience(db, proof_key):
     call(ORDERS + "/orders", 401, headers={
         "Authorization": f"DPoP {billing}", "DPoP": sign_orders_proof(proof_key, billing),
     })
+
+
+def test_introspection_only_exposes_callers_scopes(db, proof_key):
+    user, family, token, _ = seed_grant(db, proof_key)
+    scopes = ["openid", "profile", "orders:read", "billing:read"]
+    audiences = [ORDERS_AUDIENCE, BILLING_AUDIENCE]
+    db.execute("UPDATE token_families SET scopes = %s, resources = %s WHERE id = %s",
+               (scopes, audiences, family))
+    db.execute("UPDATE access_tokens SET scopes = %s, audiences = %s WHERE family_id = %s",
+               (scopes, audiences, family))
+    orders = introspect(token)
+    billing = introspect(token, "billing-api", "integration-billing-only")
+    assert orders["active"] is True and orders["scope"] == "orders:read"
+    assert billing["active"] is True and billing["scope"] == "billing:read"
+    assert orders["aud"] == [ORDERS_AUDIENCE]
+    assert billing["aud"] == [BILLING_AUDIENCE]
+    assert orders["sub"].startswith("rs_") and orders["sub"] != str(user)
+    assert billing["sub"].startswith("rs_") and billing["sub"] != orders["sub"]
+    assert introspect(token)["sub"] == orders["sub"]
+    _, second_family, second_token, _ = seed_grant(db, proof_key)
+    db.execute("UPDATE token_families SET user_id = %s WHERE id = %s", (user, second_family))
+    assert introspect(second_token)["sub"] == orders["sub"]
 
 
 def test_disabled_oauth_client_has_inactive_tokens_without_affecting_other_clients(db, proof_key):
@@ -297,6 +342,22 @@ def test_resource_server_registry_changes_take_effect_without_restart(db, proof_
             "UPDATE resource_servers SET secret_hash = %s, enabled = %s WHERE client_id = 'orders-api'",
             (original[0], original[3]),
         )
+
+
+@pytest.mark.parametrize("audience", [
+    "orders-api", "https://orders.example.test/#fragment", "https://orders.example.test/#",
+    "https://", "http://[invalid", "https:relative-path",
+])
+def test_resource_registration_rejects_invalid_audience(db, audience):
+    client_id = "invalid-" + secrets.token_hex(8)
+    result = subprocess.run(
+        [sys.executable, "/integration/register_resource_server.py", client_id,
+         audience, "TEST_RESOURCE_SECRET", "--scope", "orders:read"],
+        env={**os.environ, "TEST_RESOURCE_SECRET": "test-only-secret"},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 2 and "Audience must be an absolute URI" in result.stderr
+    assert db.execute("SELECT 1 FROM resource_servers WHERE client_id = %s", (client_id,)).fetchone() is None
 
 
 def assert_cookie_cleared(headers, name):
@@ -369,7 +430,9 @@ def test_logout_revokes_family_and_clears_both_sessions(db, proof_key):
 
 
 @pytest.fixture
-def browser():
+def browser(db):
+    # Browser-flow tests each start without a prior approval from another test.
+    db.execute("DELETE FROM consent_decisions WHERE client_id IN ('integration-demo', 'integration-second')")
     return build_opener(ProxyHandler({}), RejectRedirects(), HTTPCookieProcessor(CookieJar()))
 
 
@@ -461,6 +524,36 @@ def test_sign_in_consent_and_pkce_code_exchange(browser, db):
     assert json.loads(body)["error"] == "invalid_grant"
 
 
+def test_prior_consent_skips_prompt_until_access_expands(browser, db):
+    fields, state = consent_form(browser)
+    first_callback, _ = submit_consent(browser, fields, state, "approved")
+    call(first_callback, 303, opener=browser)
+    before = db.execute(
+        "SELECT count(*) FROM consent_decisions WHERE client_id = 'integration-demo'"
+    ).fetchone()[0]
+
+    headers, _ = call(DEMO + "/login", 302, opener=browser)
+    headers, _ = call(headers["Location"], 303, opener=browser)
+    assert headers["Location"].startswith(DEMO + "/callback?")
+    assert "code" in parse_qs(urlsplit(headers["Location"]).query)
+    call(headers["Location"], 303, opener=browser)
+    assert db.execute(
+        "SELECT count(*) FROM consent_decisions WHERE client_id = 'integration-demo'"
+    ).fetchone()[0] == before
+
+    headers, _ = call(DEMO + "/login", 302, opener=browser)
+    parts = urlsplit(headers["Location"])
+    params = parse_qsl(parts.query)
+    params = [(key, value + " billing:read" if key == "scope" else value)
+              for key, value in params]
+    params.append(("resource", BILLING_AUDIENCE))
+    expanded_url = parts._replace(query=urlencode(params)).geturl()
+    headers, _ = call(expanded_url, 303, opener=browser)
+    assert headers["Location"].startswith("/consent?")
+    _, page = call(urljoin(TG, headers["Location"]), 200, opener=browser)
+    assert b"billing:read" in page and BILLING_AUDIENCE.encode() in page
+
+
 def test_denied_consent_returns_to_demo(browser):
     fields, state = consent_form(browser)
     callback, query = submit_consent(browser, fields, state, "denied")
@@ -513,6 +606,29 @@ def test_resource_scope_change_blocks_code_issue(browser, db):
                        {"Accept": "application/json"}, opener=browser)
         assert json.loads(body)["error"] == "invalid_scope"
         assert db.execute("SELECT count(*) FROM consent_decisions WHERE client_id = 'integration-demo'").fetchone()[0] == before
+    finally:
+        db.execute("UPDATE resource_servers SET allowed_scopes = '{orders:read}' WHERE client_id = 'orders-api'")
+
+
+def test_resource_scope_change_blocks_code_exchange(browser, db):
+    fields, state = consent_form(browser)
+    _, query = submit_consent(browser, fields, state, "approved")
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        pending = read_demo_record(redis, "tg:demo:oauth:" + digest(state).hexdigest())
+    key = ECKey.import_key(pending["dpopPrivateJwk"])
+    nonce = token_nonce(key)
+    before = db.execute("SELECT count(*) FROM token_families WHERE client_id = 'integration-demo'").fetchone()[0]
+    form = {
+        "grant_type": "authorization_code", "client_id": "integration-demo",
+        "code": query["code"][0], "redirect_uri": DEMO + "/callback",
+        "code_verifier": pending["codeVerifier"],
+    }
+    try:
+        db.execute("UPDATE resource_servers SET allowed_scopes = '{}' WHERE client_id = 'orders-api'")
+        _, body = call(TG + "/token", 400, form,
+                       {"DPoP": sign_token_proof(key, nonce=nonce)})
+        assert json.loads(body)["error"] == "invalid_grant"
+        assert db.execute("SELECT count(*) FROM token_families WHERE client_id = 'integration-demo'").fetchone()[0] == before
     finally:
         db.execute("UPDATE resource_servers SET allowed_scopes = '{orders:read}' WHERE client_id = 'orders-api'")
 
