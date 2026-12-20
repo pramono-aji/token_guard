@@ -38,11 +38,17 @@ Token Guard records explicit consent decisions per user and client. A later
 authorization skips the consent page when the latest approval covers all
 requested scopes and resources; expanded access or a later denial prompts
 again. Each authorization still receives a fresh one-use code.
+Clients can request `prompt=consent` on `/authorize` to show the consent page
+again even when a prior approval covers the request.
 
 Token Guard signs ID tokens with RS256 and publishes the public signing key at
 `/.well-known/jwks.json`. Before displaying a successful result, the demo
 verifies the ID token signature and checks its issuer, audience, expiry, and
 nonce.
+`/.well-known/oauth-authorization-server` publishes RFC 8414 metadata for the
+configured issuer, authorization and token endpoints, JWKS, introspection,
+PKCE, and supported DPoP algorithm. API scopes are registered dynamically, so
+the document does not publish a fixed `scopes_supported` list.
 
 To refresh, send a form-encoded `POST /token` with
 `grant_type=refresh_token`, `client_id`, and the current `refresh_token`.

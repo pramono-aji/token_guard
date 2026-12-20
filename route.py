@@ -114,6 +114,7 @@ async def authorize(request: Request) -> Response:
             "nonce",
             "resource",
             "dpop_jkt",
+            "prompt",
         }
         if set(request.query_params.keys()) - allowed_parameters:
             return oidc.authorization_error("invalid_request", "Unsupported authorization parameter")
@@ -136,6 +137,7 @@ async def authorize(request: Request) -> Response:
             challenge_method = one("code_challenge_method")
             nonce = one("nonce", required=False)
             dpop_jkt = one("dpop_jkt")
+            prompt = one("prompt", required=False)
             resource_values = request.query_params.getlist("resource")
         except ValueError as error:
             return oidc.authorization_error("invalid_request", f"Missing or repeated {error.args[0]}")
@@ -150,6 +152,8 @@ async def authorize(request: Request) -> Response:
             return oidc.authorization_error("invalid_request", "redirect_uri does not match registration")
         if response_type != "code":
             return oidc.authorization_error("unsupported_response_type", "Only response_type=code is supported")
+        if prompt not in (None, "consent"):
+            return oidc.authorization_error("invalid_request", "Only prompt=consent is supported")
         if not client_state or len(client_state) > 512:
             return oidc.authorization_error("invalid_request", "Invalid state")
         scopes = scope_value.split() if scope_value else []
@@ -183,6 +187,7 @@ async def authorize(request: Request) -> Response:
             "requested_resources": resource_values,
             "nonce": nonce,
             "dpop_jkt": dpop_jkt,
+            "force_consent": prompt == "consent",
             "user_id": None,
             "created_at": int(time.time()),
         }
@@ -228,10 +233,12 @@ async def authorize(request: Request) -> Response:
         return login
 
     pending["user_id"] = user_id
-    try:
-        reuse_consent = await asyncio.to_thread(oidc.has_reusable_consent, user_id, pending)
-    except (psycopg.Error, ValueError, KeyError, TypeError):
-        return oidc.authorization_error("server_error", "Consent service unavailable", 503)
+    reuse_consent = False
+    if not pending.get("force_consent"):
+        try:
+            reuse_consent = await asyncio.to_thread(oidc.has_reusable_consent, user_id, pending)
+        except (psycopg.Error, ValueError, KeyError, TypeError):
+            return oidc.authorization_error("server_error", "Consent service unavailable", 503)
     if reuse_consent:
         try:
             locked = await redis.set(
@@ -749,6 +756,14 @@ async def introspect_token(request: Request) -> Response:
     except psycopg.Error:
         return oidc.oauth_token_error("server_error", "Introspection service unavailable", 503)
     return JSONResponse(content=details, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/.well-known/oauth-authorization-server")
+async def authorization_server_metadata() -> Response:
+    return JSONResponse(
+        content=oidc.authorization_server_metadata(),
+        headers={"Cache-Control": "public, max-age=300", "Access-Control-Allow-Origin": "*"},
+    )
 
 
 @app.get("/.well-known/jwks.json")

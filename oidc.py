@@ -308,6 +308,24 @@ def public_jwks() -> dict[str, list[dict[str, object]]]:
     return {"keys": [token_signing_key().as_dict(private=False)]}
 
 
+def authorization_server_metadata() -> dict[str, object]:
+    base_url = TOKEN_GUARD_ISSUER.rstrip("/")
+    return {
+        "issuer": TOKEN_GUARD_ISSUER,
+        "authorization_endpoint": base_url + "/authorize",
+        "token_endpoint": base_url + "/token",
+        "jwks_uri": base_url + "/.well-known/jwks.json",
+        "introspection_endpoint": base_url + "/introspect",
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
+        "code_challenge_methods_supported": ["S256"],
+        "dpop_signing_alg_values_supported": ["ES256"],
+    }
+
+
 def issue_jwt(claims: dict[str, object], token_type: str) -> str:
     key = token_signing_key()
     return jwt.encode(

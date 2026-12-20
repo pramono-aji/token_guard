@@ -61,6 +61,33 @@ def call(url, status, form=None, headers=None, *, opener=HTTP):
     return response_headers, body
 
 
+def test_authorization_server_metadata_advertises_available_endpoints():
+    headers, body = call(TG + "/.well-known/oauth-authorization-server", 200)
+    metadata = json.loads(body)
+    issuer = "http://token-guard:3000"
+    assert metadata == {
+        "issuer": issuer,
+        "authorization_endpoint": issuer + "/authorize",
+        "token_endpoint": issuer + "/token",
+        "jwks_uri": issuer + "/.well-known/jwks.json",
+        "introspection_endpoint": issuer + "/introspect",
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
+        "code_challenge_methods_supported": ["S256"],
+        "dpop_signing_alg_values_supported": ["ES256"],
+    }
+    assert headers["Access-Control-Allow-Origin"] == "*"
+    assert "max-age=300" in headers["Cache-Control"]
+    call(metadata["authorization_endpoint"], 400)
+    call(metadata["token_endpoint"], 400, {})
+    call(metadata["introspection_endpoint"], 401, {})
+    _, jwks = call(metadata["jwks_uri"], 200)
+    assert len(json.loads(jwks)["keys"]) == 1
+
+
 def introspect(token, client="orders-api", secret="integration-orders-only"):
     credentials = base64.b64encode(f"{client}:{secret}".encode()).decode()
     _, body = call(TG + "/introspect", 200, {"token": token},
@@ -524,7 +551,7 @@ def test_sign_in_consent_and_pkce_code_exchange(browser, db):
     assert json.loads(body)["error"] == "invalid_grant"
 
 
-def test_prior_consent_skips_prompt_until_access_expands(browser, db):
+def test_prior_consent_skips_prompt_unless_forced_or_access_expands(browser, db):
     fields, state = consent_form(browser)
     first_callback, _ = submit_consent(browser, fields, state, "approved")
     call(first_callback, 303, opener=browser)
@@ -540,6 +567,23 @@ def test_prior_consent_skips_prompt_until_access_expands(browser, db):
     assert db.execute(
         "SELECT count(*) FROM consent_decisions WHERE client_id = 'integration-demo'"
     ).fetchone()[0] == before
+
+    headers, _ = call(DEMO + "/login", 302, opener=browser)
+    parts = urlsplit(headers["Location"])
+    forced_url = parts._replace(query=urlencode(parse_qsl(parts.query) + [("prompt", "consent")])).geturl()
+    headers, _ = call(forced_url, 303, opener=browser)
+    assert headers["Location"].startswith("/consent?")
+    _, page = call(urljoin(TG, headers["Location"]), 200, opener=browser)
+    fields = {}
+    for field in ("request_id", "csrf_token"):
+        match = re.search(fr'name="{field}" value="([A-Za-z0-9_-]+)"'.encode(), page)
+        assert match is not None
+        fields[field] = match[1].decode()
+    forced_callback, _ = submit_consent(browser, fields, parse_qs(parts.query)["state"][0], "approved")
+    call(forced_callback, 303, opener=browser)
+    assert db.execute(
+        "SELECT count(*) FROM consent_decisions WHERE client_id = 'integration-demo'"
+    ).fetchone()[0] == before + 1
 
     headers, _ = call(DEMO + "/login", 302, opener=browser)
     parts = urlsplit(headers["Location"])
