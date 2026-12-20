@@ -246,6 +246,40 @@ def test_resource_servers_are_isolated_by_audience(db, proof_key):
     })
 
 
+def test_resource_server_registry_changes_take_effect_without_restart(db, proof_key):
+    assert db.execute(
+        "SELECT 1 FROM schema_migrations WHERE version = '0004_resource_servers'"
+    ).fetchone() == (1,)
+    _, _, token, _ = seed_grant(db, proof_key)
+    original = db.execute(
+        "SELECT secret_hash, audience, dpop_enabled, enabled FROM resource_servers WHERE client_id = 'orders-api'"
+    ).fetchone()
+    assert original == (digest("integration-orders-only").digest(), ORDERS_AUDIENCE, True, True)
+
+    def check_introspection(secret, status):
+        credentials = base64.b64encode(f"orders-api:{secret}".encode()).decode()
+        headers, body = call(TG + "/introspect", status, {"token": token}, {
+            "Authorization": f"Basic {credentials}",
+        })
+        return json.loads(body)
+
+    try:
+        db.execute("UPDATE resource_servers SET enabled = FALSE WHERE client_id = 'orders-api'")
+        assert check_introspection("integration-orders-only", 401)["error"] == "invalid_client"
+        new_secret = secrets.token_urlsafe(32)
+        db.execute(
+            "UPDATE resource_servers SET enabled = TRUE, secret_hash = %s WHERE client_id = 'orders-api'",
+            (digest(new_secret).digest(),),
+        )
+        assert check_introspection("integration-orders-only", 401)["error"] == "invalid_client"
+        assert check_introspection(new_secret, 200)["active"] is True
+    finally:
+        db.execute(
+            "UPDATE resource_servers SET secret_hash = %s, enabled = %s WHERE client_id = 'orders-api'",
+            (original[0], original[3]),
+        )
+
+
 def assert_cookie_cleared(headers, name):
     cookies = SimpleCookie()
     for value in headers.get_all("Set-Cookie", []):

@@ -33,9 +33,6 @@ services:
       ID_TOKEN_TTL_SECONDS: ${ID_TOKEN_TTL_SECONDS}
       REFRESH_TOKEN_TTL_SECONDS: ${REFRESH_TOKEN_TTL_SECONDS:-604800}
       TOKEN_FAMILY_TTL_SECONDS: ${TOKEN_FAMILY_TTL_SECONDS:-2592000}
-      RESOURCE_SERVERS_JSON: ${RESOURCE_SERVERS_JSON:-[]}
-      ORDERS_INTROSPECTION_SECRET: ${ORDERS_INTROSPECTION_SECRET:-}
-      ORDERS_API_AUDIENCE: ${ORDERS_API_AUDIENCE:-}
       ORDERS_API_URL: ${ORDERS_API_URL:-http://orders-api:3000/orders}
       PORT: ${PORT}
     ports:
@@ -64,8 +61,8 @@ services:
       ORDERS_API_URL: ${ORDERS_API_URL:-http://orders-api:3000/orders}
       REDIS_URL: ${REDIS_URL}
     depends_on:
-      token-guard:
-        condition: service_healthy
+      resource-seed:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
       interval: 10s
@@ -85,14 +82,29 @@ services:
       BILLING_API_URL: ${BILLING_API_URL:-http://billing-api:3000/invoices}
       REDIS_URL: ${REDIS_URL}
     depends_on:
-      token-guard:
-        condition: service_healthy
+      resource-seed:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
       interval: 10s
       timeout: 3s
       retries: 5
     restart: unless-stopped
+
+  resource-seed:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["sh", "-c", "python register_resource_server.py orders-api \"$$ORDERS_API_AUDIENCE\" ORDERS_INTROSPECTION_SECRET && python register_resource_server.py billing-api \"$$BILLING_API_AUDIENCE\" BILLING_INTROSPECTION_SECRET"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      ORDERS_API_AUDIENCE: ${ORDERS_API_AUDIENCE:-}
+      ORDERS_INTROSPECTION_SECRET: ${ORDERS_INTROSPECTION_SECRET:-}
+      BILLING_API_AUDIENCE: ${BILLING_API_AUDIENCE:-}
+      BILLING_INTROSPECTION_SECRET: ${BILLING_INTROSPECTION_SECRET:-}
+    depends_on:
+      token-guard:
+        condition: service_healthy
 
   demo-client:
     build:

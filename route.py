@@ -632,12 +632,14 @@ async def exchange_token(request: Request) -> Response:
 
 @app.post("/introspect")
 async def introspect_token(request: Request) -> Response:
-    if not oidc.RESOURCE_SERVERS:
-        return oidc.oauth_token_error("server_error", "Introspection is not configured", 503)
     authorization = request.headers.getlist("authorization")
-    resource_server = (
-        oidc.authenticate_resource_server(authorization[0]) if len(authorization) == 1 else None
-    )
+    try:
+        resource_server = (
+            await asyncio.to_thread(oidc.authenticate_resource_server, authorization[0])
+            if len(authorization) == 1 else None
+        )
+    except psycopg.Error:
+        return oidc.oauth_token_error("server_error", "Introspection service unavailable", 503)
     if resource_server is None:
         return JSONResponse(
             status_code=401,

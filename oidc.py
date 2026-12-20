@@ -58,57 +58,8 @@ DPOP_TOKEN_NONCE_TTL_SECONDS = 60
 
 @dataclass(frozen=True)
 class ResourceServer:
-    secret_digest: bytes
     audience: str
     dpop_enabled: bool
-
-
-def load_resource_servers() -> dict[bytes, ResourceServer]:
-    """Load caller credentials and their allowed audiences from configuration."""
-    try:
-        entries = json.loads(os.environ.get("RESOURCE_SERVERS_JSON") or "[]")
-    except ValueError:
-        raise RuntimeError("RESOURCE_SERVERS_JSON must contain valid JSON") from None
-    if not isinstance(entries, list):
-        raise RuntimeError("RESOURCE_SERVERS_JSON must contain an array")
-
-    orders_secret = os.environ.get("ORDERS_INTROSPECTION_SECRET", "")
-    orders_audience = os.environ.get("ORDERS_API_AUDIENCE", "")
-    if orders_secret and orders_audience and not any(
-        isinstance(entry, dict) and entry.get("client_id") == "orders-api"
-        for entry in entries
-    ):
-        entries.append({
-            "client_id": "orders-api", "secret": orders_secret, "audience": orders_audience,
-        })
-
-    registry: dict[bytes, ResourceServer] = {}
-    audiences: set[str] = set()
-    for index, entry in enumerate(entries, start=1):
-        if not isinstance(entry, dict):
-            raise RuntimeError(f"Resource server entry {index} must be an object")
-        client_id, secret, audience = (entry.get(field) for field in ("client_id", "secret", "audience"))
-        if not all(isinstance(value, str) and value.strip() for value in (client_id, secret, audience)):
-            raise RuntimeError(f"Resource server entry {index} requires client_id, secret, and audience")
-        if ":" in client_id or any(char.isspace() for char in client_id + audience):
-            raise RuntimeError(f"Resource server entry {index} has an invalid client ID or audience")
-        dpop_enabled = entry.get("dpop_enabled", client_id == "orders-api")
-        if type(dpop_enabled) is not bool:
-            raise RuntimeError(f"Resource server entry {index} requires a boolean dpop_enabled")
-        try:
-            caller = client_id.encode("utf-8")
-            digest = hashlib.sha256(secret.encode("utf-8")).digest()
-            audience.encode("utf-8")
-        except UnicodeError:
-            raise RuntimeError(f"Resource server entry {index} contains invalid UTF-8") from None
-        if caller in registry or audience in audiences:
-            raise RuntimeError("Resource server client IDs and audiences must be unique")
-        registry[caller] = ResourceServer(digest, audience, dpop_enabled)
-        audiences.add(audience)
-    return registry
-
-
-RESOURCE_SERVERS = load_resource_servers()
 
 
 def authenticate_resource_server(authorization: str) -> ResourceServer | None:
@@ -120,12 +71,20 @@ def authenticate_resource_server(authorization: str) -> ResourceServer | None:
     except ValueError:
         return None
     caller, separator, secret = credentials.partition(b":")
-    registration = RESOURCE_SERVERS.get(caller)
-    if not separator or registration is None:
+    if not separator or not caller or len(caller) > 256 or len(secret) > 1024:
         return None
-    if hmac.compare_digest(hashlib.sha256(secret).digest(), registration.secret_digest):
-        return registration
-    return None
+    try:
+        client_id = caller.decode("utf-8")
+    except UnicodeError:
+        return None
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as connection:
+        row = connection.execute(
+            """SELECT secret_hash, audience, dpop_enabled FROM resource_servers
+               WHERE client_id = %s AND enabled""", (client_id,),
+        ).fetchone()
+    if row is None or not hmac.compare_digest(hashlib.sha256(secret).digest(), bytes(row[0])):
+        return None
+    return ResourceServer(row[1], row[2])
 
 
 def introspect_access_token(token: str, resource_server: ResourceServer) -> dict[str, object]:

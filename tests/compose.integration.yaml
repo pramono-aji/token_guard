@@ -58,12 +58,7 @@ services:
       TOKEN_GUARD_PRIVATE_KEY_B64: ${INTEGRATION_SIGNING_KEY_B64:?Use scripts/run_integration.py}
       TOKEN_GUARD_KEY_ID: integration-key
       TOKEN_GUARD_ISSUER: http://token-guard:3000
-      ORDERS_API_AUDIENCE: https://orders.example.test
-      ORDERS_INTROSPECTION_SECRET: integration-orders-only
       ORDERS_API_URL: http://orders-api:3000/orders
-      RESOURCE_SERVERS_JSON: >-
-        [{"client_id":"billing-api","secret":"integration-billing-only","audience":"https://billing.example.test","dpop_enabled":true},
-         {"client_id":"inventory-api","secret":"integration-inventory-only","audience":"https://inventory.example.test"}]
     networks:
       default:
         aliases:
@@ -89,8 +84,8 @@ services:
       ORDERS_API_URL: http://orders-api:3000/orders
       REDIS_URL: redis://redis:6379/0
     depends_on:
-      token-guard:
-        condition: service_healthy
+      resource-seed:
+        condition: service_completed_successfully
     healthcheck:
       <<: *health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
@@ -105,11 +100,23 @@ services:
       BILLING_API_URL: http://billing-api:3000/invoices
       REDIS_URL: redis://redis:6379/0
     depends_on:
-      token-guard:
-        condition: service_healthy
+      resource-seed:
+        condition: service_completed_successfully
     healthcheck:
       <<: *health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
+
+  resource-seed:
+    <<: *app
+    command: ["sh", "-c", "python register_resource_server.py orders-api https://orders.example.test ORDERS_INTROSPECTION_SECRET && python register_resource_server.py billing-api https://billing.example.test BILLING_INTROSPECTION_SECRET && python register_resource_server.py inventory-api https://inventory.example.test INVENTORY_INTROSPECTION_SECRET --no-dpop"]
+    environment:
+      DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
+      ORDERS_INTROSPECTION_SECRET: integration-orders-only
+      BILLING_INTROSPECTION_SECRET: integration-billing-only
+      INVENTORY_INTROSPECTION_SECRET: integration-inventory-only
+    depends_on:
+      token-guard:
+        condition: service_healthy
 
   demo-client:
     build:

@@ -136,21 +136,21 @@ Each resource server sends its HTTP Basic credentials and a form-encoded
 audience, the token and family expiry, and family revocation. Each API then
 checks the scope required by its own endpoint.
 
-The Orders service uses `ORDERS_INTROSPECTION_SECRET` and `ORDERS_API_AUDIENCE`.
-To register another API, set `RESOURCE_SERVERS_JSON` in `.env` and recreate
-the Token Guard container. Each entry needs a unique client ID, its own
-random secret, and a unique audience.
+Token Guard stores resource-server client IDs, audiences, DPoP policy, status,
+and SHA-256 hashes of introspection secrets in PostgreSQL. The `resource-seed`
+Compose job registers Orders and Billing once on a fresh database; rerunning it
+does not overwrite later database changes. Each API keeps its own plaintext
+secret in its service environment. `RESOURCE_SERVERS_JSON` is no longer used.
+Migration `0004_resource_servers.sql` creates the table automatically on both
+new and existing development databases, preserving their data.
 
-```dotenv
-RESOURCE_SERVERS_JSON='[{"client_id":"billing-api","secret":"replace-with-a-random-secret","audience":"https://billing-api.example.test","dpop_enabled":true}]'
-```
-
-Pass the matching credentials to the new API. Add its audience to
+To register another API, set its secret in an environment variable and run
+`python register_resource_server.py <client_id> <audience> <secret_env>` inside
+the Token Guard image. Pass the same secret and audience to the new API. Add
+its audience to
 `OAUTH_ALLOWED_RESOURCES` and allow the appropriate scopes so OAuth clients
 can request them. Use HTTPS for introspection outside the local Compose network.
 
-The built-in Orders registration enables DPoP by default. For other registered
-APIs, set `"dpop_enabled": true` after the API validates proofs and rejects
-bound tokens sent as Bearer. Introspection returns `token_type: DPoP` and
+New registrations enable DPoP by default. Introspection returns `token_type: DPoP` and
 `cnf.jkt` for active bound tokens only to a DPoP-enabled caller with a matching
 audience. Other callers receive `active: false` for those tokens.
