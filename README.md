@@ -3,6 +3,25 @@
 Small FastAPI service and plain JavaScript demo client for an OAuth 2.0
 authorization-code flow with PKCE and Google sign-in.
 
+### OAuth client registration
+
+Migration `0005_oauth_clients.sql` creates public OAuth client registrations with
+an array of exact redirect URIs. Clients have no secret; `/authorize` requires S256
+PKCE and a DPoP key thumbprint, while `/token` requires a matching DPoP proof.
+The client must be enabled and its requested scopes and resources must be
+registered. Token Guard checks registration again before consent redirects,
+code exchange, refresh, and browser logout. Invalid redirect URIs receive a
+local error response; Token Guard never redirects to them.
+
+After starting the stack, explicitly register the demo once with
+`docker compose --profile setup run --build --rm oauth-client-setup`. This command
+reads the demo ID, redirect URI, and API audiences from `.env`. It does not
+overwrite an existing registration. To register another public client, run
+`python register_oauth_client.py CLIENT_ID --redirect-uri HTTPS_CALLBACK --scope
+openid --scope orders:read --resource ORDERS_AUDIENCE` inside the Token Guard
+image with `DATABASE_URL` set. Repeat `--redirect-uri`, `--scope`, and
+`--resource` as needed. PostgreSQL is the source of truth for these grants.
+
 The demo client starts the flow at `/authorize`, receives the one-time code at
 `/callback`, and immediately posts it with its PKCE verifier to Token Guard's
 `/token` endpoint. Token Guard consumes the code atomically and returns a
@@ -65,7 +84,7 @@ the session and its key.
 
 The demo submits one browser POST to Token Guard's `/logout`. Token Guard
 revokes the token family, clears its browser session, and redirects to
-`/logout/callback` on the registered demo origin. The demo verifies the signed
+`/logout/callback` on the registered client origin. The demo verifies the signed
 result and clears its own session. The browser flow uses the same-site origins
 in local Compose. Google shows its account chooser at the next sign-in.
 
@@ -147,9 +166,9 @@ new and existing development databases, preserving their data.
 To register another API, set its secret in an environment variable and run
 `python register_resource_server.py <client_id> <audience> <secret_env>` inside
 the Token Guard image. Pass the same secret and audience to the new API. Add
-its audience to
-`OAUTH_ALLOWED_RESOURCES` and allow the appropriate scopes so OAuth clients
-can request them. Use HTTPS for introspection outside the local Compose network.
+its audience and scopes to the intended `oauth_clients` registration if that
+client should be able to request them. Use HTTPS for introspection outside the
+local Compose network.
 
 New registrations enable DPoP by default. Introspection returns `token_type: DPoP` and
 `cnf.jkt` for active bound tokens only to a DPoP-enabled caller with a matching

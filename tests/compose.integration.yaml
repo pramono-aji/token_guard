@@ -51,10 +51,6 @@ services:
       DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
       REDIS_URL: redis://redis:6379/0
       REFRESH_RETRY_ENCRYPTION_KEY_B64: ${INTEGRATION_REFRESH_RETRY_KEY_B64:?Use scripts/run_integration.py}
-      OAUTH_CLIENT_ID: integration-demo
-      OAUTH_REDIRECT_URI: http://demo-client.integration.test:5000/callback
-      OAUTH_ALLOWED_SCOPES: openid profile email orders:read billing:read
-      OAUTH_ALLOWED_RESOURCES: https://orders.example.test https://billing.example.test
       TOKEN_GUARD_PRIVATE_KEY_B64: ${INTEGRATION_SIGNING_KEY_B64:?Use scripts/run_integration.py}
       TOKEN_GUARD_KEY_ID: integration-key
       TOKEN_GUARD_ISSUER: http://token-guard:3000
@@ -118,6 +114,15 @@ services:
       token-guard:
         condition: service_healthy
 
+  oauth-client-seed:
+    <<: *app
+    command: ["sh", "-c", "python register_oauth_client.py integration-demo --redirect-uri http://demo-client.integration.test:5000/callback --scope openid --scope profile --scope email --scope orders:read --scope billing:read --resource https://orders.example.test --resource https://billing.example.test && python register_oauth_client.py integration-second --redirect-uri http://second-client.integration.test:5000/callback --scope openid --scope profile --scope billing:read --resource https://billing.example.test"]
+    environment:
+      DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
+    depends_on:
+      token-guard:
+        condition: service_healthy
+
   demo-client:
     build:
       context: ../demo-client
@@ -138,8 +143,8 @@ services:
         aliases:
           - demo-client.integration.test
     depends_on:
-      token-guard:
-        condition: service_healthy
+      oauth-client-seed:
+        condition: service_completed_successfully
     healthcheck:
       <<: *health
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]

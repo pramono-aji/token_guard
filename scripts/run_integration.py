@@ -36,6 +36,8 @@ def main():
         if status == 0:
             status = run("run", "--build", "--rm", "--no-deps", "-T", "pytest",
                          "python", "-m", "pytest", "-q", *sys.argv[1:])
+        else:
+            run("logs", "oauth-client-seed", "token-guard")
     finally:
         cleanup = run("down", "--volumes")
     return status or cleanup

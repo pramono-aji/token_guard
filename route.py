@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import dpop
 import oidc
+import oauth_clients
 from migration import apply_migrations
 import psycopg
 from redis import Redis as SyncRedis
@@ -28,10 +29,6 @@ from redis.exceptions import RedisError
 DATABASE_URL = os.environ.get("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL must be configured")
-OAUTH_CLIENT_ID = os.environ.get("OAUTH_CLIENT_ID", "")
-OAUTH_REDIRECT_URI = os.environ.get("OAUTH_REDIRECT_URI", "")
-OAUTH_ALLOWED_SCOPES = set(os.environ.get("OAUTH_ALLOWED_SCOPES", "").split())
-OAUTH_ALLOWED_RESOURCES = set(os.environ.get("OAUTH_ALLOWED_RESOURCES", "").split())
 TOKEN_GUARD_AUTHZ_FLOW_COOKIE = oidc.TOKEN_GUARD_AUTHZ_FLOW_COOKIE
 AUTHORIZATION_REQUEST_TTL_SECONDS = int(
     os.environ.get("AUTHORIZATION_REQUEST_TTL_SECONDS", "600")
@@ -63,11 +60,6 @@ app.mount("/static", StaticFiles(directory=BASE_DIRECTORY / "static"), name="sta
 
 @app.get("/authorize")
 async def authorize(request: Request) -> Response:
-    if not OAUTH_CLIENT_ID or not OAUTH_REDIRECT_URI:
-        return oidc.authorization_error(
-            "server_error", "OAuth client configuration is missing", status_code=503
-        )
-
     request_id_values = request.query_params.getlist("request_id")
     if request_id_values:
         if len(request_id_values) != 1 or len(request.query_params) != 1:
@@ -92,6 +84,14 @@ async def authorize(request: Request) -> Response:
             return oidc.authorization_error("invalid_request", "Invalid authorization transaction")
         if not dpop.is_thumbprint(pending.get("dpop_jkt")):
             return oidc.authorization_error("invalid_request", "DPoP is required. Start a new sign-in.")
+        try:
+            client = await asyncio.to_thread(oauth_clients.get_client, pending.get("client_id", ""))
+        except psycopg.Error:
+            return oidc.authorization_error("server_error", "Client registry unavailable", 503)
+        if not client or not client.permits(pending.get("redirect_uri", ""),
+                                             pending.get("requested_scopes", []),
+                                             pending.get("requested_resources", [])):
+            return oidc.authorization_error("unauthorized_client", "Client registration changed")
     else:
         allowed_parameters = {
             "client_id",
@@ -130,20 +130,24 @@ async def authorize(request: Request) -> Response:
         except ValueError as error:
             return oidc.authorization_error("invalid_request", f"Missing or repeated {error.args[0]}")
 
-        if client_id != OAUTH_CLIENT_ID:
+        try:
+            client = await asyncio.to_thread(oauth_clients.get_client, client_id)
+        except psycopg.Error:
+            return oidc.authorization_error("server_error", "Client registry unavailable", 503)
+        if not client or not client.enabled:
             return oidc.authorization_error("unauthorized_client", "Unknown client_id")
-        if redirect_uri != OAUTH_REDIRECT_URI:
+        if redirect_uri not in client.redirect_uris:
             return oidc.authorization_error("invalid_request", "redirect_uri does not match registration")
         if response_type != "code":
             return oidc.authorization_error("unsupported_response_type", "Only response_type=code is supported")
         if not client_state or len(client_state) > 512:
             return oidc.authorization_error("invalid_request", "Invalid state")
         scopes = scope_value.split() if scope_value else []
-        if len(scopes) != len(set(scopes)) or not set(scopes).issubset(OAUTH_ALLOWED_SCOPES):
+        if len(scopes) != len(set(scopes)) or not set(scopes).issubset(client.allowed_scopes):
             return oidc.authorization_error("invalid_scope", "One or more scopes are not allowed")
         if not BASE64URL_43_PATTERN.fullmatch(code_challenge or "") or challenge_method != "S256":
             return oidc.authorization_error("invalid_request", "A valid S256 PKCE challenge is required")
-        if any(not item or item not in OAUTH_ALLOWED_RESOURCES for item in resource_values):
+        if any(not item or item not in client.allowed_resources for item in resource_values):
             return oidc.authorization_error("invalid_target", "One or more resources are not allowed")
         if nonce is not None and len(nonce) > 512:
             return oidc.authorization_error("invalid_request", "Invalid nonce")
@@ -258,6 +262,14 @@ async def show_consent(request: Request) -> Response:
         return oidc.authorization_error("invalid_request", "Invalid authorization transaction")
     if not isinstance(pending, dict):
         return oidc.authorization_error("invalid_request", "Invalid authorization transaction")
+    try:
+        client = await asyncio.to_thread(oauth_clients.get_client, pending.get("client_id", ""))
+    except psycopg.Error:
+        return oidc.authorization_error("server_error", "Client registry unavailable", 503)
+    if not client or not client.permits(pending.get("redirect_uri", ""),
+                                         pending.get("requested_scopes", []),
+                                         pending.get("requested_resources", [])):
+        return oidc.authorization_error("unauthorized_client", "Client registration changed")
 
     try:
         user_id = await oidc.get_session_user_id(request, redis)
@@ -361,6 +373,14 @@ async def submit_consent(request: Request) -> Response:
         return oidc.authorization_error("invalid_request", "Invalid authorization transaction")
     if not isinstance(pending, dict):
         return oidc.authorization_error("invalid_request", "Invalid authorization transaction")
+    try:
+        client = await asyncio.to_thread(oauth_clients.get_client, pending.get("client_id", ""))
+    except psycopg.Error:
+        return oidc.authorization_error("server_error", "Client registry unavailable", 503)
+    if not client or not client.permits(pending.get("redirect_uri", ""),
+                                         pending.get("requested_scopes", []),
+                                         pending.get("requested_resources", [])):
+        return oidc.authorization_error("unauthorized_client", "Client registration changed")
 
     try:
         user_id = await oidc.get_session_user_id(request, redis)
@@ -492,15 +512,18 @@ async def exchange_token(request: Request) -> Response:
     if not client_id:
         return oidc.oauth_token_error("invalid_request", "Missing client_id")
     if (
-        not OAUTH_CLIENT_ID
-        or min(
+        min(
             oidc.ACCESS_TOKEN_TTL_SECONDS,
             oidc.REFRESH_TOKEN_TTL_SECONDS,
             oidc.TOKEN_FAMILY_TTL_SECONDS,
         ) <= 0
     ):
         return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
-    if client_id != OAUTH_CLIENT_ID:
+    try:
+        client = await asyncio.to_thread(oauth_clients.get_client, client_id)
+    except psycopg.Error:
+        return oidc.oauth_token_error("server_error", "Client registry unavailable", 503)
+    if not client or not client.enabled:
         return oidc.oauth_token_error("invalid_client", "Unknown client_id", 401)
 
     proof_headers = request.headers.getlist("dpop")
@@ -522,6 +545,7 @@ async def exchange_token(request: Request) -> Response:
                 oidc.rotate_refresh_token, client_id, refresh_token, requested_scopes,
                 proof_thumbprint=proof_thumbprint,
                 retry_id=retry_ids[0] if retry_ids else None, retry_cache=refresh_retry_cache,
+                allowed_scopes=client.allowed_scopes, allowed_resources=client.allowed_resources,
             )
         except oidc.DPoPNonceRequired as challenge:
             return oidc.dpop_nonce_challenge(challenge.nonce)
@@ -545,9 +569,9 @@ async def exchange_token(request: Request) -> Response:
         return oidc.oauth_token_error("invalid_request", "Missing required token parameter")
     if len(code) > 4096 or len(code_verifier) > 128:
         return oidc.oauth_token_error("invalid_request", "Invalid token request parameter")
-    if not OAUTH_REDIRECT_URI or not oidc.TOKEN_GUARD_PRIVATE_KEY_B64 or not oidc.TOKEN_GUARD_KEY_ID:
+    if not oidc.TOKEN_GUARD_PRIVATE_KEY_B64 or not oidc.TOKEN_GUARD_KEY_ID:
         return oidc.oauth_token_error("server_error", "Token endpoint is not configured", 503)
-    if redirect_uri != OAUTH_REDIRECT_URI:
+    if redirect_uri not in client.redirect_uris:
         return oidc.oauth_token_error("invalid_grant", "redirect_uri does not match")
     try:
         proof_thumbprint = await oidc.token_proof_thumbprint(redis, proof_headers, request.method)
@@ -563,6 +587,9 @@ async def exchange_token(request: Request) -> Response:
         return oidc.oauth_token_error("server_error", "Authorization service unavailable", 503)
     if not grant:
         return oidc.oauth_token_error("invalid_grant", "Authorization code is invalid or expired")
+    if not client.permits(redirect_uri, grant.get("granted_scopes", []),
+                          grant.get("granted_resources", [])):
+        return oidc.oauth_token_error("invalid_grant", "Client registration changed")
 
     user_id = grant.get("user_id")
     granted_scopes = grant.get("granted_scopes", [])
@@ -706,30 +733,31 @@ async def logout(request: Request) -> Response:
             if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", values[0]):
                 return oidc.oauth_token_error("invalid_request", "Invalid logout request")
 
-            registered_uri = urlsplit(OAUTH_REDIRECT_URI)
-            origin = f"{registered_uri.scheme}://{registered_uri.netloc}"
-            if request.headers.get("origin") != origin:
-                return oidc.oauth_token_error("invalid_request", "Invalid logout origin")
-
             ticket_hash = hashlib.sha256(values[0].encode("ascii")).hexdigest()
             saved = await redis.getdel(f"tg:demo:logout:request:{ticket_hash}")
             if not saved:
                 return oidc.oauth_token_error("invalid_request", "Logout request expired or already used")
             pending = json.loads(saved)
-            if pending["client_id"] != OAUTH_CLIENT_ID:
+            client_id = pending["client_id"]
+            client = await asyncio.to_thread(oauth_clients.get_client, client_id)
+            if not client or not client.enabled:
                 return oidc.oauth_token_error("invalid_request", "Invalid logout client")
+            origin = request.headers.get("origin", "")
+            if not any(f"{parts.scheme}://{parts.netloc}" == origin
+                       for parts in (urlsplit(uri) for uri in client.redirect_uris)):
+                return oidc.oauth_token_error("invalid_request", "Invalid logout origin")
             session_user = await oidc.get_session_user_id(request, redis)
             if not await asyncio.to_thread(
                 oidc.revoke_logout_family,
                 bytes.fromhex(pending["refresh_hash"]),
-                OAUTH_CLIENT_ID,
+                client_id,
                 session_user,
             ):
                 return oidc.oauth_token_error("invalid_request", "Logout does not match the session")
             now = int(time.time())
             result = oidc.issue_jwt({
                 "iss": oidc.TOKEN_GUARD_ISSUER,
-                "aud": OAUTH_CLIENT_ID,
+                "aud": client_id,
                 "iat": now,
                 "exp": now + 60,
                 "state": pending["state"],

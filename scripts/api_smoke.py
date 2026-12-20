@@ -212,7 +212,7 @@ def run_case(case):
 
     audience = os.environ.get("ORDERS_API_AUDIENCE")
     secret = os.environ.get("ORDERS_INTROSPECTION_SECRET")
-    client_id = os.environ.get("OAUTH_CLIENT_ID")
+    client_id = os.environ.get("DEMO_CLIENT_ID")
     check(all((audience, secret, client_id)), "Orders credentials, audience, and OAuth client must be configured")
     if case == "introspect-unknown":
         check(introspect(unknown, secret) == {"active": False}, "expected only active: false")

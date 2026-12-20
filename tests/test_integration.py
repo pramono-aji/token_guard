@@ -451,6 +451,103 @@ def test_denied_consent_returns_to_demo(browser):
     assert b"Authorization denied" in page
 
 
+def test_registered_clients_are_isolated(browser, db):
+    first, second = "integration-demo", "integration-second"
+    first_uri = DEMO + "/callback"
+    second_uri = "http://second-client.integration.test:5000/callback"
+    key = ECKey.generate_key("P-256")
+    verifier = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(digest(verifier).digest()).rstrip(b"=").decode()
+
+    def auth(client_id, redirect_uri, scope, resource):
+        return TG + "/authorize?" + urlencode({
+            "client_id": client_id, "redirect_uri": redirect_uri,
+            "response_type": "code", "scope": scope, "resource": resource,
+            "state": secrets.token_urlsafe(32), "code_challenge": challenge,
+            "code_challenge_method": "S256", "dpop_jkt": key.thumbprint(),
+        })
+
+    # Invalid redirect URIs are never used, even for a registered client.
+    for client_id, wrong_uri, scope, resource in (
+        (first, second_uri, "openid", ORDERS_AUDIENCE),
+        (second, first_uri, "openid", BILLING_AUDIENCE),
+        (first, "https://attacker.example/callback", "openid", ORDERS_AUDIENCE),
+    ):
+        headers, body = call(auth(client_id, wrong_uri, scope, resource), 400, opener=browser)
+        assert "Location" not in headers
+        assert json.loads(body)["error"] == "invalid_request"
+    for scope, resource, expected in (
+        ("orders:read", BILLING_AUDIENCE, "invalid_scope"),
+        ("openid", ORDERS_AUDIENCE, "invalid_target"),
+    ):
+        headers, body = call(auth(second, second_uri, scope, resource), 400, opener=browser)
+        assert "Location" not in headers
+        assert json.loads(body)["error"] == expected
+
+    # The first client completes its browser login, leaving a Token Guard session.
+    fields, state = consent_form(browser)
+    first_callback, first_query = submit_consent(browser, fields, state, "approved")
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        pending = read_demo_record(redis, "tg:demo:oauth:" + digest(state).hexdigest())
+    first_key = ECKey.import_key(pending["dpopPrivateJwk"])
+    first_form = {
+        "grant_type": "authorization_code", "client_id": first,
+        "code": first_query["code"][0], "redirect_uri": first_uri,
+        "code_verifier": pending["codeVerifier"],
+    }
+    _, body = call(TG + "/token", 400, {**first_form, "client_id": second},
+                   {"DPoP": sign_token_proof(first_key)})
+    assert json.loads(body)["error"] in {"invalid_grant", "invalid_dpop_proof"}
+    call(first_callback, 303, opener=browser)
+    assert db.execute("SELECT count(*) FROM token_families WHERE client_id = %s", (first,)).fetchone()[0] >= 1
+
+    headers, _ = call(auth(second, second_uri, "openid profile billing:read", BILLING_AUDIENCE),
+                      303, opener=browser)
+    _, page = call(urljoin(TG, headers["Location"]), 200, opener=browser)
+    assert b"billing:read" in page
+    second_fields = {}
+    for field in ("request_id", "csrf_token"):
+        second_fields[field] = re.search(
+            fr'name="{field}" value="([A-Za-z0-9_-]+)"'.encode(), page
+        )[1].decode()
+    _, body = call(TG + "/consent", 200,
+                   {**second_fields, "decision": "approved"},
+                   {"Accept": "application/json"}, opener=browser)
+    second_callback = json.loads(body)["redirect_url"]
+    assert second_callback.startswith(second_uri + "?")
+    second_code = parse_qs(urlsplit(second_callback).query)["code"][0]
+    second_form = {
+        "grant_type": "authorization_code", "client_id": second,
+        "code": second_code, "redirect_uri": second_uri, "code_verifier": verifier,
+    }
+    db.execute("UPDATE oauth_clients SET enabled = FALSE WHERE client_id = %s", (second,))
+    try:
+        headers, body = call(auth(second, second_uri, "openid", BILLING_AUDIENCE), 400,
+                             opener=browser)
+        assert "Location" not in headers and json.loads(body)["error"] == "unauthorized_client"
+        _, body = call(TG + "/token", 401, second_form,
+                       {"DPoP": sign_token_proof(key)})
+        assert json.loads(body)["error"] == "invalid_client"
+    finally:
+        db.execute("UPDATE oauth_clients SET enabled = TRUE WHERE client_id = %s", (second,))
+    db.execute("UPDATE oauth_clients SET redirect_uris = '{}' WHERE client_id = %s", (second,))
+    try:
+        _, body = call(TG + "/token", 400, second_form,
+                       {"DPoP": sign_token_proof(key)})
+        assert json.loads(body)["error"] == "invalid_grant"
+    finally:
+        db.execute("UPDATE oauth_clients SET redirect_uris = %s WHERE client_id = %s",
+                   ([second_uri], second))
+    for changed in ({"client_id": first}, {"redirect_uri": first_uri}):
+        _, body = call(TG + "/token", 400, {**second_form, **changed},
+                       {"DPoP": sign_token_proof(key)})
+        assert json.loads(body)["error"] == "invalid_grant"
+    _, body = call(TG + "/token", 200, second_form, {"DPoP": sign_token_proof(key)})
+    result = json.loads(body)
+    assert result["token_type"] == "DPoP" and result["access_token"] and result["refresh_token"]
+    assert db.execute("SELECT count(*) FROM token_families WHERE client_id = %s", (second,)).fetchone()[0] >= 1
+
+
 @pytest.mark.parametrize("invalid", ["state", "nonce"])
 def test_google_callback_rejects_invalid_state_or_nonce(browser, invalid):
     upstream, _ = upstream_request(browser)

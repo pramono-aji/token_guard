@@ -18,10 +18,6 @@ services:
       GOOGLE_HTTP_TIMEOUT_SECONDS: ${GOOGLE_HTTP_TIMEOUT_SECONDS}
       TOKEN_GUARD_SESSION_TTL_SECONDS: ${TOKEN_GUARD_SESSION_TTL_SECONDS}
       TOKEN_GUARD_SESSION_COOKIE: ${TOKEN_GUARD_SESSION_COOKIE}
-      OAUTH_CLIENT_ID: ${OAUTH_CLIENT_ID}
-      OAUTH_REDIRECT_URI: ${OAUTH_REDIRECT_URI}
-      OAUTH_ALLOWED_SCOPES: ${OAUTH_ALLOWED_SCOPES}
-      OAUTH_ALLOWED_RESOURCES: ${OAUTH_ALLOWED_RESOURCES}
       TOKEN_GUARD_AUTHZ_FLOW_COOKIE: ${TOKEN_GUARD_AUTHZ_FLOW_COOKIE}
       AUTHORIZATION_REQUEST_TTL_SECONDS: ${AUTHORIZATION_REQUEST_TTL_SECONDS}
       AUTHORIZATION_CODE_TTL_SECONDS: ${AUTHORIZATION_CODE_TTL_SECONDS}
@@ -102,6 +98,22 @@ services:
       ORDERS_INTROSPECTION_SECRET: ${ORDERS_INTROSPECTION_SECRET:-}
       BILLING_API_AUDIENCE: ${BILLING_API_AUDIENCE:-}
       BILLING_INTROSPECTION_SECRET: ${BILLING_INTROSPECTION_SECRET:-}
+    depends_on:
+      token-guard:
+        condition: service_healthy
+
+  oauth-client-setup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: [setup]
+    command: ["sh", "-c", "python register_oauth_client.py \"$$DEMO_CLIENT_ID\" --redirect-uri \"$$DEMO_CLIENT_REDIRECT_URI\" --scope openid --scope profile --scope email --scope orders:read --scope billing:read --resource \"$$ORDERS_API_AUDIENCE\" --resource \"$$BILLING_API_AUDIENCE\""]
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      DEMO_CLIENT_ID: ${DEMO_CLIENT_ID}
+      DEMO_CLIENT_REDIRECT_URI: ${DEMO_CLIENT_REDIRECT_URI}
+      ORDERS_API_AUDIENCE: ${ORDERS_API_AUDIENCE}
+      BILLING_API_AUDIENCE: ${BILLING_API_AUDIENCE}
     depends_on:
       token-guard:
         condition: service_healthy

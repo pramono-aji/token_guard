@@ -391,6 +391,7 @@ def _store_refresh_retry(cache: SyncRedis, key: str, payload: dict) -> None:
 def rotate_refresh_token(
     client_id: str, refresh_token: str, requested_scopes: list[str],
     *, proof_thumbprint: str, retry_id: str | None, retry_cache: SyncRedis,
+    allowed_scopes: frozenset[str], allowed_resources: frozenset[str],
 ) -> dict[str, object] | None:
     token_hash = hashlib.sha256(refresh_token.encode("utf-8")).digest()
     retry_id_hash = hashlib.sha256(retry_id.encode("ascii")).hexdigest() if retry_id else None
@@ -409,6 +410,8 @@ def rotate_refresh_token(
         if family is None:
             return None
         family_id, scopes, resources, family_expires_at, revoked_at, dpop_jkt = family
+        if not set(scopes).issubset(allowed_scopes) or not set(resources).issubset(allowed_resources):
+            return None
         # Check the sender binding before consumed-token reuse can revoke the family.
         if dpop_jkt != proof_thumbprint:
             return None
