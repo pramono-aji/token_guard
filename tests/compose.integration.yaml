@@ -116,7 +116,7 @@ services:
 
   oauth-client-seed:
     <<: *app
-    command: ["sh", "-c", "python register_oauth_client.py integration-demo --redirect-uri http://demo-client.integration.test:5000/callback --scope openid --scope profile --scope email --scope orders:read --scope billing:read --resource https://orders.example.test --resource https://billing.example.test && python register_oauth_client.py integration-second --redirect-uri http://second-client.integration.test:5000/callback --scope openid --scope profile --scope billing:read --resource https://billing.example.test"]
+    command: ["sh", "-c", "python register_oauth_client.py integration-demo --display-name 'Integration Demo' --redirect-uri http://demo-client.integration.test:5000/callback --scope openid --scope profile --scope email --scope orders:read --scope billing:read --resource https://orders.example.test --resource https://billing.example.test && python register_oauth_client.py integration-second --display-name 'Billing Test App' --redirect-uri http://second-client.integration.test:5000/callback --scope openid --scope profile --scope billing:read --resource https://billing.example.test"]
     environment:
       DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
     depends_on:

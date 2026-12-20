@@ -382,6 +382,7 @@ def consent_form(browser, *, dpop_thumbprints=None):
     headers, _ = call(headers["Location"], 303, opener=browser)
     headers, _ = call(urljoin(TG, headers["Location"]), 303, opener=browser)
     _, page = call(urljoin(TG, headers["Location"]), 200, opener=browser)
+    assert b"<strong>Integration Demo</strong> is requesting access" in page
     assert b"Review access" in page and b"orders:read" in page
     assert ORDERS_AUDIENCE.encode() in page
     fields = {}
@@ -505,6 +506,7 @@ def test_registered_clients_are_isolated(browser, db):
                       303, opener=browser)
     _, page = call(urljoin(TG, headers["Location"]), 200, opener=browser)
     assert b"billing:read" in page
+    assert b"<strong>Billing Test App</strong> is requesting access" in page
     second_fields = {}
     for field in ("request_id", "csrf_token"):
         second_fields[field] = re.search(

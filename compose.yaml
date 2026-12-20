@@ -107,10 +107,11 @@ services:
       context: .
       dockerfile: Dockerfile
     profiles: [setup]
-    command: ["sh", "-c", "python register_oauth_client.py \"$$DEMO_CLIENT_ID\" --redirect-uri \"$$DEMO_CLIENT_REDIRECT_URI\" --scope openid --scope profile --scope email --scope orders:read --scope billing:read --resource \"$$ORDERS_API_AUDIENCE\" --resource \"$$BILLING_API_AUDIENCE\""]
+    command: ["sh", "-c", "python register_oauth_client.py \"$$DEMO_CLIENT_ID\" --display-name \"$$DEMO_CLIENT_NAME\" --redirect-uri \"$$DEMO_CLIENT_REDIRECT_URI\" --scope openid --scope profile --scope email --scope orders:read --scope billing:read --resource \"$$ORDERS_API_AUDIENCE\" --resource \"$$BILLING_API_AUDIENCE\""]
     environment:
       DATABASE_URL: ${DATABASE_URL}
       DEMO_CLIENT_ID: ${DEMO_CLIENT_ID}
+      DEMO_CLIENT_NAME: ${DEMO_CLIENT_NAME}
       DEMO_CLIENT_REDIRECT_URI: ${DEMO_CLIENT_REDIRECT_URI}
       ORDERS_API_AUDIENCE: ${ORDERS_API_AUDIENCE}
       BILLING_API_AUDIENCE: ${BILLING_API_AUDIENCE}

@@ -6,7 +6,8 @@ authorization-code flow with PKCE and Google sign-in.
 ### OAuth client registration
 
 Migration `0005_oauth_clients.sql` creates public OAuth client registrations with
-an array of exact redirect URIs. Clients have no secret; `/authorize` requires S256
+an array of exact redirect URIs and a display name shown on the consent page.
+Clients have no secret; `/authorize` requires S256
 PKCE and a DPoP key thumbprint, while `/token` requires a matching DPoP proof.
 The client must be enabled and its requested scopes and resources must be
 registered. Token Guard checks registration again before consent redirects,
@@ -17,7 +18,7 @@ After starting the stack, explicitly register the demo once with
 `docker compose --profile setup run --build --rm oauth-client-setup`. This command
 reads the demo ID, redirect URI, and API audiences from `.env`. It does not
 overwrite an existing registration. To register another public client, run
-`python register_oauth_client.py CLIENT_ID --redirect-uri HTTPS_CALLBACK --scope
+`python register_oauth_client.py CLIENT_ID --display-name "App Name" --redirect-uri HTTPS_CALLBACK --scope
 openid --scope orders:read --resource ORDERS_AUDIENCE` inside the Token Guard
 image with `DATABASE_URL` set. Repeat `--redirect-uri`, `--scope`, and
 `--resource` as needed. PostgreSQL is the source of truth for these grants.

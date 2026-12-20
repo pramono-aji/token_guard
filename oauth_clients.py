@@ -9,6 +9,7 @@ import psycopg
 @dataclass(frozen=True)
 class OAuthClient:
     client_id: str
+    display_name: str
     enabled: bool
     allowed_scopes: frozenset[str]
     allowed_resources: frozenset[str]
@@ -26,11 +27,11 @@ class OAuthClient:
 def get_client(client_id: str) -> OAuthClient | None:
     with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=10) as connection:
         row = connection.execute(
-            """SELECT enabled, allowed_scopes, allowed_resources, redirect_uris
+            """SELECT display_name, enabled, allowed_scopes, allowed_resources, redirect_uris
                FROM oauth_clients WHERE client_id = %s AND client_type = 'public'""",
             (client_id,),
         ).fetchone()
         if row is None:
             return None
-    return OAuthClient(client_id, row[0], frozenset(row[1]), frozenset(row[2]),
-                       frozenset(row[3]))
+    return OAuthClient(client_id, row[0], row[1], frozenset(row[2]), frozenset(row[3]),
+                       frozenset(row[4]))

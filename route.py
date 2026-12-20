@@ -308,7 +308,7 @@ async def show_consent(request: Request) -> Response:
     scope_items = "".join(f"<li>{html.escape(scope)}</li>" for scope in scopes) or "<li>None</li>"
     resource_items = "".join(f"<li>{html.escape(resource)}</li>" for resource in resources) or "<li>None</li>"
     replacements = {
-        "{{CLIENT_ID}}": html.escape(str(pending.get("client_id", ""))),
+        "{{CLIENT_NAME}}": html.escape(client.display_name),
         "{{SCOPE_ITEMS}}": scope_items,
         "{{RESOURCE_ITEMS}}": resource_items,
         "{{REQUEST_ID}}": html.escape(request_id, quote=True),
