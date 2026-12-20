@@ -74,26 +74,40 @@ function matches(left, right) {
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-function requestTokens(parameters, privateJwk, { retryId, timeoutMs = 10_000 } = {}) {
-  const headers = { Accept: "application/json", DPoP: signDpopProof(privateJwk, "POST", tokenUrl) };
-  if (retryId) headers["Idempotency-Key"] = retryId;
-  return fetch(tokenUrl, {
-    method: "POST",
-    headers,
-    body: new URLSearchParams(parameters),
-    redirect: "error",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+function createTokenExchange(privateJwk, { retryId, timeoutMs = 10_000 } = {}) {
+  let nonce;
+  function send(parameters) {
+    const headers = { Accept: "application/json", DPoP: signDpopProof(privateJwk, "POST", tokenUrl, { nonce }) };
+    if (retryId) headers["Idempotency-Key"] = retryId;
+    return fetch(tokenUrl, {
+      method: "POST",
+      headers,
+      body: new URLSearchParams(parameters),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+  return async (parameters) => {
+    const response = await send(parameters);
+    const challenge = response.headers.get("DPoP-Nonce");
+    if (response.status === 400 && challenge && (await response.clone().json())?.error === "use_dpop_nonce") {
+      nonce = challenge;
+      return send(parameters);
+    }
+    return response;
+  };
 }
 
 async function requestRefreshTokens(session) {
-  const retry = { retryId: randomBytes(32).toString("base64url"), timeoutMs: 5_000 };
+  const exchange = createTokenExchange(session.dpopPrivateJwk, {
+    retryId: randomBytes(32).toString("base64url"), timeoutMs: 5_000,
+  });
   const parameters = {
     grant_type: "refresh_token", client_id: clientId, refresh_token: session.refreshToken,
   };
   async function attempt() {
     const startedAt = Math.floor(Date.now() / 1000);
-    const upstream = await requestTokens(parameters, session.dpopPrivateJwk, retry);
+    const upstream = await exchange(parameters);
     return { startedAt, tokens: upstream.ok ? await upstream.json() : null };
   }
   try {
@@ -113,7 +127,7 @@ async function loadOrders({ accessToken, dpopPrivateJwk }) {
     const headers = {
       Accept: "application/json",
       Authorization: `DPoP ${accessToken}`,
-      DPoP: signDpopProof(dpopPrivateJwk, "GET", ordersUrl, accessToken),
+      DPoP: signDpopProof(dpopPrivateJwk, "GET", ordersUrl, { accessToken }),
     };
     const response = await fetch(ordersUrl, {
       headers,
@@ -628,13 +642,14 @@ async function completeAuthorization(request, response, url) {
 
   try {
     const exchangeStartedAt = Math.floor(Date.now() / 1000);
-    const tokenHttpResponse = await requestTokens({
+    const exchange = createTokenExchange(transaction.dpopPrivateJwk);
+    const tokenHttpResponse = await exchange({
       grant_type: "authorization_code",
       code: codes[0],
       redirect_uri: redirectUri,
       client_id: clientId,
       code_verifier: transaction.codeVerifier,
-    }, transaction.dpopPrivateJwk);
+    });
     const tokenResponse = await tokenHttpResponse.json();
     if (!tokenHttpResponse.ok || typeof tokenResponse?.access_token !== "string") {
       process.stdout.write(`Token exchange failed with HTTP ${tokenHttpResponse.status}\n`);

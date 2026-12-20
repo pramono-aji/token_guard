@@ -14,7 +14,7 @@ export function dpopThumbprint(privateJwk) {
   return createHash("sha256").update(JSON.stringify(publicJwk(privateJwk))).digest("base64url");
 }
 
-export function signDpopProof(privateJwk, method, url, accessToken) {
+export function signDpopProof(privateJwk, method, url, { accessToken, nonce } = {}) {
   const target = new URL(url);
   target.search = "";
   target.hash = "";
@@ -28,6 +28,7 @@ export function signDpopProof(privateJwk, method, url, accessToken) {
   if (accessToken !== undefined) {
     claims.ath = createHash("sha256").update(accessToken, "ascii").digest("base64url");
   }
+  if (nonce !== undefined) claims.nonce = nonce;
   const encodedHeader = Buffer.from(JSON.stringify(header)).toString("base64url");
   const encodedClaims = Buffer.from(JSON.stringify(claims)).toString("base64url");
   const input = `${encodedHeader}.${encodedClaims}`;

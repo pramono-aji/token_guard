@@ -155,6 +155,16 @@ Token Guard uses the receiver `token-guard` for both code exchange and refresh,
 so a proof already used for either grant cannot be reused at `/token`.
 The Orders API uses the receiver `orders-api` for protected resource requests.
 
+### Token endpoint DPoP nonce
+
+`tg:dpop:nonce:token-guard:<sha256(nonce)>`
+
+TTL: 60 seconds. The value is the DPoP public key thumbprint. Token Guard
+generates an opaque nonce when a valid proof has a missing, expired, or
+mismatched nonce, then returns it in the `DPoP-Nonce` header. The nonce may be
+used with multiple proofs from that key until it expires. Token Guard checks
+the nonce before reserving the proof ID or consuming the grant.
+
 ### Refresh retry response
 
 `tg:refresh:retry:<sha256(successor_refresh_token)>`

@@ -51,15 +51,21 @@ async def app(scope: Scope, receive: Receive, send: Send) -> None:
 
     async def send_or_drop(message: Message) -> None:
         nonlocal drop_body
-        if message["type"] == "http.response.start" and message["status"] == 200:
+        if message["type"] == "http.response.start":
+            status = message["status"]
+            if status != 200 and not (status == 400 and "dpop-nonce" in Headers(raw=message["headers"])):
+                await send(message)
+                return
             form = parse_qs(body.decode("utf-8"))
             if form.get("grant_type") == ["refresh_token"]:
                 token_hash = hashlib.sha256(form["refresh_token"][0].encode()).hexdigest()
                 attempt = await redis.rpushx(f"tg:test:drop-refresh:{token_hash}", json.dumps({
                     "retry_id_hash": hashlib.sha256(retry_id.encode()).hexdigest(),
                     "proof_hash": hashlib.sha256(proof.encode()).hexdigest(),
+                    "status": status,
                 }))
-                drop_body = attempt == 2  # The armed marker occupies the first list entry.
+                # The marker and nonce challenge precede the first successful exchange.
+                drop_body = status == 200 and attempt == 3
         if drop_body and message["type"] == "http.response.body":
             # Uvicorn closes the connection because it has already sent the response headers.
             raise ConnectionError("Test dropped the committed refresh response body")

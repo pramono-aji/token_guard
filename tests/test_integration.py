@@ -102,8 +102,17 @@ def sign_dpop_proof(key, *, claims=None, headers=None, signer=None):
     )
 
 
-def sign_token_proof(key):
-    return sign_dpop_proof(key, claims={"htu": INTEGRATION_TOKEN_URL})
+def token_nonce(key):
+    proof = sign_dpop_proof(key, claims={"htu": INTEGRATION_TOKEN_URL})
+    headers, body = call(TG + "/token", 400, {
+        "grant_type": "refresh_token", "client_id": "integration-demo", "refresh_token": "nonce-challenge",
+    }, {"DPoP": proof})
+    assert json.loads(body)["error"] == "use_dpop_nonce"
+    return headers["DPoP-Nonce"]
+
+
+def sign_token_proof(key, *, nonce=None):
+    return sign_dpop_proof(key, claims={"htu": INTEGRATION_TOKEN_URL, "nonce": nonce or token_nonce(key)})
 
 
 def sign_orders_proof(key, token, **claims):
@@ -349,14 +358,13 @@ def test_sign_in_consent_and_pkce_code_exchange(browser, db):
     with Redis.from_url(os.environ["REDIS_URL"]) as redis:
         pending = read_demo_record(redis, "tg:demo:oauth:" + digest(state).hexdigest())
     key = ECKey.import_key(pending["dpopPrivateJwk"])
-    proof_claims = {"htu": INTEGRATION_TOKEN_URL}
 
     form = {
         "grant_type": "authorization_code", "client_id": "integration-demo",
         "code": query["code"][0], "redirect_uri": DEMO + "/callback",
         "code_verifier": secrets.token_urlsafe(32),
     }
-    _, body = call(TG + "/token", 400, form, {"DPoP": sign_dpop_proof(key, claims=proof_claims)})
+    _, body = call(TG + "/token", 400, form, {"DPoP": sign_token_proof(key)})
     assert json.loads(body)["error"] == "invalid_grant"
 
     # The demo redeems the same code through its real callback with the right verifier.
@@ -376,7 +384,7 @@ def test_sign_in_consent_and_pkce_code_exchange(browser, db):
 
     _, body = call(
         TG + "/token", 400, {**form, "code_verifier": pending["codeVerifier"]},
-        {"DPoP": sign_dpop_proof(key, claims=proof_claims)},
+        {"DPoP": sign_token_proof(key)},
     )
     assert json.loads(body)["error"] == "invalid_grant"
 

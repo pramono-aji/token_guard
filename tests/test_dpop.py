@@ -25,10 +25,10 @@ from dpop import (
     validate_dpop_proof,
 )
 from test_integration import (
-    BILLING_AUDIENCE, DEMO, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form,
+    BILLING_AUDIENCE, DEMO, INTEGRATION_TOKEN_URL, ORDERS, ORDERS_AUDIENCE, TG, browser, call, consent_form,
     db, digest, introspect, parallel_refresh_responses, proof_key, read_demo_record, refresh,
     replace_dpop_thumbprints, request, seed_grant, sign_dpop_proof as sign_proof, sign_orders_proof,
-    sign_token_proof, submit_consent,
+    sign_token_proof, submit_consent, token_nonce,
 )
 
 
@@ -220,6 +220,21 @@ def test_bound_code_requires_matching_fresh_dpop_proof(browser, db, proof_key):
     assert refresh(tokens["refresh_token"], 400, proof=fresh_proof)["error"] == "invalid_dpop_proof"
 
 
+def test_token_code_nonce_challenge_leaves_code_available(browser, proof_key):
+    form = authorization_code_form(browser, thumbprint=proof_key.thumbprint())
+    headers, body = call(TG + "/token", 400, form, {
+        "DPoP": sign_proof(proof_key, claims={"htu": INTEGRATION_TOKEN_URL}),
+    })
+    assert json.loads(body)["error"] == "use_dpop_nonce"
+    assert headers["Cache-Control"] == "no-store"
+    assert len(headers.get_all("DPoP-Nonce")) == 1
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        assert redis.exists("tg:code:" + digest(form["code"]).hexdigest())
+    proof = sign_token_proof(proof_key, nonce=headers["DPoP-Nonce"])
+    _, body = call(TG + "/token", 200, form, {"DPoP": proof})
+    assert json.loads(body)["token_type"] == "DPoP"
+
+
 def test_dpop_policy_rejects_preexisting_unbound_authorization_code(browser, proof_key):
     form = authorization_code_form(browser, thumbprint=proof_key.thumbprint())
     code_key = "tg:code:" + digest(form["code"]).hexdigest()
@@ -253,6 +268,50 @@ def issue_bound_tokens(browser, key):
     form = authorization_code_form(browser, thumbprint=key.thumbprint())
     _, body = call(TG + "/token", 200, form, {"DPoP": sign_token_proof(key)})
     return json.loads(body)
+
+
+def test_refresh_nonce_challenges_leave_token_available_and_require_bound_nonce(browser, db, proof_key):
+    original = issue_bound_tokens(browser, proof_key)["refresh_token"]
+    retry_id = secrets.token_urlsafe(32)
+    form = {"grant_type": "refresh_token", "client_id": "integration-demo", "refresh_token": original}
+    headers, body = call(TG + "/token", 400, form, {
+        "DPoP": sign_proof(proof_key, claims={"htu": INTEGRATION_TOKEN_URL}),
+        "Idempotency-Key": retry_id,
+    })
+    assert json.loads(body)["error"] == "use_dpop_nonce"
+    stale = headers["DPoP-Nonce"]
+    nonce_key = "tg:dpop:nonce:token-guard:" + digest(stale).hexdigest()
+    with Redis.from_url(os.environ["REDIS_URL"]) as redis:
+        assert redis.get(nonce_key).decode() == proof_key.thumbprint()
+        assert 0 < redis.ttl(nonce_key) <= 60
+        redis.expire(nonce_key, 0)
+
+    headers, body = call(TG + "/token", 400, form, {
+        "DPoP": sign_token_proof(proof_key, nonce=stale), "Idempotency-Key": retry_id,
+    })
+    assert json.loads(body)["error"] == "use_dpop_nonce"
+    nonce = headers["DPoP-Nonce"]
+    assert nonce != stale
+
+    _, body = call(TG + "/token", 400, form, {
+        "DPoP": sign_token_proof(ECKey.generate_key("P-256"), nonce=nonce),
+        "Idempotency-Key": retry_id,
+    })
+    assert json.loads(body)["error"] == "use_dpop_nonce"
+    assert db.execute(
+        """SELECT t.consumed_at, f.revoked_at
+           FROM refresh_tokens AS t JOIN token_families AS f ON f.id = t.family_id
+           WHERE t.token_hash = %s""",
+        (digest(original).digest(),),
+    ).fetchone() == (None, None)
+
+    proof = sign_token_proof(proof_key, nonce=nonce)
+    rotated = refresh(original, 200, proof=proof, retry_id=retry_id)
+    assert rotated["refresh_token"] != original
+    assert refresh(original, 400, proof=proof, retry_id=retry_id)["error"] == "invalid_dpop_proof"
+    retried = refresh(original, 200, proof=sign_token_proof(proof_key, nonce=nonce), retry_id=retry_id)
+    assert retried["refresh_token"] == rotated["refresh_token"]
+    assert introspect(rotated["access_token"])["active"] is True
 
 
 def test_dpop_refresh_requires_fresh_proof_from_bound_key(browser, proof_key):
@@ -357,7 +416,8 @@ def test_dpop_refresh_reuse_outside_same_attempt_revokes_family(browser, db, pro
 def test_concurrent_dpop_refresh_allows_only_one_success(browser, db, proof_key):
     original = issue_bound_tokens(browser, proof_key)["refresh_token"]
     request_count = 100
-    proofs = [sign_token_proof(proof_key) for _ in range(request_count)]
+    nonce = token_nonce(proof_key)
+    proofs = [sign_token_proof(proof_key, nonce=nonce) for _ in range(request_count)]
     responses = parallel_refresh_responses(original, proofs)
 
     outcomes = Counter((status, body.get("error")) for status, body in responses)

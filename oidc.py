@@ -22,6 +22,7 @@ from joserfc.jwk import KeySet, RSAKey
 import psycopg
 from redis import Redis as SyncRedis
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 import dpop
 
@@ -52,6 +53,7 @@ ID_TOKEN_TTL_SECONDS = int(os.environ.get("ID_TOKEN_TTL_SECONDS", "900"))
 REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "604800"))
 TOKEN_FAMILY_TTL_SECONDS = int(os.environ.get("TOKEN_FAMILY_TTL_SECONDS", "2592000"))
 REFRESH_RETRY_GRACE_SECONDS = 15
+DPOP_TOKEN_NONCE_TTL_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -212,10 +214,33 @@ def oauth_token_error(error: str, description: str, status_code: int = 400) -> J
     )
 
 
+class DPoPNonceRequired(Exception):
+    def __init__(self, nonce: str):
+        super().__init__("A current DPoP nonce is required")
+        self.nonce = nonce
+
+
+def dpop_nonce_challenge(nonce: str) -> JSONResponse:
+    response = oauth_token_error("use_dpop_nonce", "A current DPoP nonce is required")
+    response.headers["DPoP-Nonce"] = nonce
+    return response
+
+
+def _token_nonce_key(nonce: str) -> str:
+    return f"tg:dpop:nonce:token-guard:{hashlib.sha256(nonce.encode('ascii')).hexdigest()}"
+
+
 async def token_proof_thumbprint(
     redis: Redis, proof_headers: list[str], method: str,
 ) -> str:
     proof = dpop.validate_dpop_proof(proof_headers, method=method, url=DPOP_TOKEN_ENDPOINT_URL)
+    nonce = proof.nonce
+    owner = await redis.get(_token_nonce_key(nonce)) if nonce and len(nonce) == 43 and nonce.isascii() else None
+    if owner != proof.thumbprint:
+        nonce = secrets.token_urlsafe(32)
+        if not await redis.set(_token_nonce_key(nonce), proof.thumbprint, nx=True, ex=DPOP_TOKEN_NONCE_TTL_SECONDS):
+            raise RedisError("Could not store the DPoP nonce")
+        raise DPoPNonceRequired(nonce)
     await dpop.claim_dpop_proof(redis, proof, receiver="token-guard")
     return proof.thumbprint
 

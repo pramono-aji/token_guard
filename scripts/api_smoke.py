@@ -45,7 +45,7 @@ def check(condition, message):
         raise CheckFailed(message)
 
 
-def request(url, expected_status, *, authorization=None, proof=None, form=None, decode=True):
+def request(url, expected_status, *, authorization=None, proof=None, form=None, decode=True, include_headers=False):
     headers = {"Accept": "application/json"}
     if authorization:
         headers["Authorization"] = authorization
@@ -68,14 +68,14 @@ def request(url, expected_status, *, authorization=None, proof=None, form=None, 
         except ValueError:
             raise CheckFailed("expected a JSON response") from None
         check(isinstance(payload, dict), "expected a JSON object")
-        return payload
+        return (payload, response.headers) if include_headers else payload
 
 
 def token_hash(token):
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
-def sign_proof(key, method, url, access_token=None):
+def sign_proof(key, method, url, access_token=None, *, nonce=None):
     from joserfc import jwt
 
     target = urlsplit(url)._replace(query="", fragment="").geturl()
@@ -85,6 +85,8 @@ def sign_proof(key, method, url, access_token=None):
     }
     if access_token is not None:
         claims["ath"] = base64.urlsafe_b64encode(token_hash(access_token)).rstrip(b"=").decode("ascii")
+    if nonce is not None:
+        claims["nonce"] = nonce
     return jwt.encode(
         {"typ": "dpop+jwt", "alg": "ES256", "jwk": key.as_dict(private=False)},
         claims, key,
@@ -164,10 +166,14 @@ def introspect(token, secret, expected_status=200):
 def refresh(token, client_id, expected_status, key):
     issuer = os.environ.get("TOKEN_GUARD_ISSUER") or "http://localhost:3000"
     proof_url = os.environ.get("DPOP_TOKEN_ENDPOINT_URL") or issuer.rstrip("/") + "/token"
-    return request(
-        TOKEN_GUARD + "/token", expected_status, proof=sign_proof(key, "POST", proof_url),
-        form={"grant_type": "refresh_token", "client_id": client_id, "refresh_token": token},
+    endpoint = TOKEN_GUARD + "/token"
+    form = {"grant_type": "refresh_token", "client_id": client_id, "refresh_token": token}
+    challenge, headers = request(
+        endpoint, 400, proof=sign_proof(key, "POST", proof_url), form=form, include_headers=True,
     )
+    nonce = headers.get("DPoP-Nonce")
+    check(challenge.get("error") == "use_dpop_nonce" and nonce, "expected a DPoP nonce challenge")
+    return request(endpoint, expected_status, proof=sign_proof(key, "POST", proof_url, nonce=nonce), form=form)
 
 
 def run_case(case):

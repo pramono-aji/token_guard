@@ -33,6 +33,7 @@ class DPoPProof:
     thumbprint: str
     jti: str
     expires_at: float
+    nonce: str | None = None
 
 
 def is_thumbprint(value: object) -> bool:
@@ -139,8 +140,10 @@ def validate_dpop_proof(
             or not hmac.compare_digest(token_hash, expected_hash)
         ):
             raise DPoPProofError("DPoP proof access token hash does not match")
+    nonce = claims.get("nonce")
     return DPoPProof(
         thumbprint=thumbprint, jti=jti, expires_at=issued_at + PROOF_MAX_AGE_SECONDS,
+        nonce=nonce if isinstance(nonce, str) else None,
     )
 
 

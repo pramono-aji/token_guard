@@ -523,6 +523,8 @@ async def exchange_token(request: Request) -> Response:
                 proof_thumbprint=proof_thumbprint,
                 retry_id=retry_ids[0] if retry_ids else None, retry_cache=refresh_retry_cache,
             )
+        except oidc.DPoPNonceRequired as challenge:
+            return oidc.dpop_nonce_challenge(challenge.nonce)
         except dpop.DPoPProofError:
             return oidc.oauth_token_error("invalid_dpop_proof", "DPoP proof is invalid or already used")
         except oidc.InvalidRefreshScope:
@@ -553,6 +555,8 @@ async def exchange_token(request: Request) -> Response:
             redis, code, client_id, redirect_uri, code_verifier,
             proof_thumbprint=proof_thumbprint,
         )
+    except oidc.DPoPNonceRequired as challenge:
+        return oidc.dpop_nonce_challenge(challenge.nonce)
     except dpop.DPoPProofError:
         return oidc.oauth_token_error("invalid_dpop_proof", "DPoP proof is invalid or already used")
     except RedisError:

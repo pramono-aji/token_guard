@@ -91,11 +91,12 @@ def test_browser_dpop_refresh_retry_reuse_recovery_and_single_click_sign_out(db)
         expect(page.get_by_text("Hi, Integration User", exact=True)).to_be_visible()
         expect(page.get_by_role("table", name="Orders")).to_contain_text("ORD-1001")
         assert flow.count(("POST", urlsplit(DEMO).netloc, "/refresh")) == 1
-        marker, first_payload, retry_payload = redis.lrange(fault_key, 0, -1)
+        marker, *payloads = redis.lrange(fault_key, 0, -1)
         assert marker == b"armed"
-        first_attempt, retry_attempt = json.loads(first_payload), json.loads(retry_payload)
-        assert first_attempt["retry_id_hash"] == retry_attempt["retry_id_hash"]
-        assert first_attempt["proof_hash"] != retry_attempt["proof_hash"]
+        attempts = [json.loads(payload) for payload in payloads]
+        assert [attempt["status"] for attempt in attempts] == [400, 200, 200]
+        assert len({attempt["retry_id_hash"] for attempt in attempts}) == 1
+        assert len({attempt["proof_hash"] for attempt in attempts}) == 3
         redis.delete(fault_key)
 
         demo_cookie = next(cookie for cookie in context.cookies(DEMO) if cookie["name"] == "tg_demo_session")

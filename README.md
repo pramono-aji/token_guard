@@ -36,6 +36,13 @@ tokens with `token_type: DPoP`. Refresh requires a fresh proof from the same
 key and returns a new token pair with the same binding. Refresh-token reuse
 revokes the family after Token Guard verifies the key binding.
 
+At `POST /token`, a valid proof with a missing or stale nonce receives
+`400 use_dpop_nonce` and a `DPoP-Nonce` header. Retry with a fresh proof that
+includes the header value as its `nonce` claim. The challenge leaves the code
+or refresh token available. Token Guard nonces are bound to the proof key and
+expire after 60 seconds. The demo handles the challenge automatically and
+keeps the same refresh `Idempotency-Key`.
+
 To recover a lost refresh response, include an `Idempotency-Key` header with
 the base64url encoding of 32 random bytes. Within 15 seconds of rotation, repeat
 the same refresh request and key with a new DPoP proof from the same signing
