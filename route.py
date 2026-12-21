@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 import dpop
 import oidc
 import oauth_clients
+import rate_limit
 from migration import apply_migrations
 import psycopg
 from redis import Redis as SyncRedis
@@ -529,6 +530,16 @@ async def submit_consent(request: Request) -> Response:
 
 @app.post("/token")
 async def exchange_token(request: Request) -> Response:
+    source_ip = request.client.host if request.client else "unknown"
+    try:
+        retry_after = await rate_limit.consume_token_buckets(
+            redis, [rate_limit.token_rate_bucket(source_ip)]
+        )
+    except RedisError:
+        return oidc.oauth_token_error("server_error", "Token service unavailable", 503)
+    if retry_after:
+        return rate_limit.token_rate_limit_response(retry_after)
+
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/x-www-form-urlencoded":
         return oidc.oauth_token_error("invalid_request", "Expected application/x-www-form-urlencoded")
@@ -562,6 +573,14 @@ async def exchange_token(request: Request) -> Response:
     client_id = form.get("client_id", [""])[0]
     if not client_id:
         return oidc.oauth_token_error("invalid_request", "Missing client_id")
+    try:
+        retry_after = await rate_limit.consume_token_buckets(
+            redis, [rate_limit.token_rate_bucket(source_ip, client_id, grant_type)]
+        )
+    except RedisError:
+        return oidc.oauth_token_error("server_error", "Token service unavailable", 503)
+    if retry_after:
+        return rate_limit.token_rate_limit_response(retry_after)
     if (
         min(
             oidc.ACCESS_TOKEN_TTL_SECONDS,

@@ -55,8 +55,6 @@ TOKEN_FAMILY_TTL_SECONDS = int(os.environ.get("TOKEN_FAMILY_TTL_SECONDS", "25920
 IDENTITY_SCOPES = frozenset({"openid", "profile", "email"})
 REFRESH_RETRY_GRACE_SECONDS = 15
 DPOP_TOKEN_NONCE_TTL_SECONDS = 60
-
-
 @lru_cache(maxsize=1)
 def pairwise_subject_key() -> bytes:
     encoded = os.environ.get("PAIRWISE_SUBJECT_KEY_B64", "")

@@ -55,6 +55,12 @@ services:
       TOKEN_GUARD_KEY_ID: integration-key
       TOKEN_GUARD_ISSUER: http://token-guard:3000
       PAIRWISE_SUBJECT_KEY_B64: ${INTEGRATION_PAIRWISE_SUBJECT_KEY_B64:?Use scripts/run_integration.py}
+      TOKEN_RATE_LIMIT_IP_CAPACITY: 3000
+      TOKEN_RATE_LIMIT_IP_REFILL_PER_SECOND: 50
+      TOKEN_RATE_LIMIT_CODE_CAPACITY: 500
+      TOKEN_RATE_LIMIT_CODE_REFILL_PER_SECOND: 10
+      TOKEN_RATE_LIMIT_REFRESH_CAPACITY: 1000
+      TOKEN_RATE_LIMIT_REFRESH_REFILL_PER_SECOND: 20
       ORDERS_API_URL: http://orders-api:3000/orders
     networks:
       default:
@@ -160,6 +166,10 @@ services:
       DATABASE_URL: postgresql://integration:integration@postgres:5432/integration
       REDIS_URL: redis://redis:6379/0
       DEMO_SESSION_ENCRYPTION_KEY_B64: ${INTEGRATION_SESSION_KEY_B64:?Use scripts/run_integration.py}
+      TOKEN_RATE_LIMIT_CODE_CAPACITY: 500
+      TOKEN_RATE_LIMIT_CODE_REFILL_PER_SECOND: 10
+      TOKEN_RATE_LIMIT_REFRESH_CAPACITY: 1000
+      TOKEN_RATE_LIMIT_REFRESH_REFILL_PER_SECOND: 20
 
 volumes:
   postgres_data:

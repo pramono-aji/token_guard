@@ -52,6 +52,13 @@ the document does not publish a fixed `scopes_supported` list.
 
 To refresh, send a form-encoded `POST /token` with
 `grant_type=refresh_token`, `client_id`, and the current `refresh_token`.
+Both `/token` grant types consume an IP-wide token bucket and a separate
+client, IP, and grant-type bucket in Redis. The capacities and refill rates are
+configured with the `TOKEN_RATE_LIMIT_*` environment variables; code exchange
+and refresh have separate capacities and refill rates. Exhausted
+buckets return HTTP 429 with `Retry-After` before a code or refresh token is
+consumed. The Redis bucket logic lives in `rate_limit.py`. The source IP is
+the peer connecting to Token Guard, which is the demo backend for demo requests.
 Each successful refresh returns a new opaque access token and refresh token.
 Replace the previous refresh token and serialize refresh requests for each
 session. Reusing a consumed refresh token revokes its family and returns
