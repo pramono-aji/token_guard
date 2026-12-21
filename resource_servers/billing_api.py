@@ -7,7 +7,7 @@ from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 
-from resource_auth import NO_STORE, ResourceAuthorizer
+from resource_servers.resource_auth import NO_STORE, ResourceAuthorizer
 
 
 redis = Redis.from_url(

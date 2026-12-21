@@ -596,6 +596,16 @@ def test_dpop_orders_rejects_bearer_scheme_and_invalid_proofs(browser, proof_key
     call(ORDERS + "/orders", 200, headers={**headers, "DPoP": sign_orders_proof(proof_key, token, nonce=nonce)})
 
 
+def test_orders_rejects_missing_and_unknown_tokens():
+    _, body = call(ORDERS + "/orders", 401)
+    assert json.loads(body)["detail"] == "DPoP access token required"
+    unknown = "tg_at_" + secrets.token_urlsafe(32)
+    headers, body = call(ORDERS + "/orders", 401,
+                         headers={"Authorization": f"DPoP {unknown}"})
+    assert headers["WWW-Authenticate"] == 'DPoP error="invalid_token"'
+    assert json.loads(body)["detail"] == "Invalid access token"
+
+
 @pytest.mark.parametrize(("expire_access_token", "expected_status"), [(False, 403), (True, 401)])
 def test_dpop_orders_enforces_scope_and_expiry(db, proof_key, expire_access_token, expected_status):
     scope = "orders:read" if expire_access_token else "profile"

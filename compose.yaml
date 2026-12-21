@@ -50,7 +50,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    command: ["uvicorn", "orders_api:app", "--host", "0.0.0.0", "--port", "3000"]
+    command: ["uvicorn", "resource_servers.orders_api:app", "--host", "0.0.0.0", "--port", "3000"]
     environment:
       TOKEN_GUARD_INTROSPECTION_URL: ${TOKEN_GUARD_INTROSPECTION_URL:-http://token-guard:3000/introspect}
       ORDERS_INTROSPECTION_SECRET: ${ORDERS_INTROSPECTION_SECRET:-}
@@ -71,7 +71,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    command: ["uvicorn", "billing_api:app", "--host", "0.0.0.0", "--port", "3000"]
+    command: ["uvicorn", "resource_servers.billing_api:app", "--host", "0.0.0.0", "--port", "3000"]
     environment:
       TOKEN_GUARD_INTROSPECTION_URL: ${TOKEN_GUARD_INTROSPECTION_URL:-http://token-guard:3000/introspect}
       BILLING_INTROSPECTION_SECRET: ${BILLING_INTROSPECTION_SECRET:-}

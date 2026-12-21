@@ -102,18 +102,6 @@ revokes the token family, clears its browser session, and redirects to
 result and clears its own session. The browser flow uses the same-site origins
 in local Compose. Google shows its account chooser at the next sign-in.
 
-### API smoke checks
-
-With the local Compose stack running and Orders introspection configured, run
-`python3 scripts/api_smoke.py smoke`. Run one check with, for example,
-`python3 scripts/api_smoke.py introspect-wrong-audience`, or list the available
-cases with `python3 scripts/api_smoke.py --help`.
-
-The runner uses Python and psycopg inside the Token Guard container. It creates
-disposable rows in the local Compose PostgreSQL database and removes them after
-each case. The checks cover health, DPoP Orders authorization, introspection,
-and refresh rotation. They can run without Google sign-in.
-
 ### API integration tests
 
 Run `python3 scripts/run_integration.py` with Docker Compose and OpenSSL
@@ -150,7 +138,7 @@ It calls Token Guard's `POST /introspect` for each access token and requires
 `orders:read` before serving mock orders. The demo requests `ORDERS_API_AUDIENCE`
 as its OAuth resource and shows the orders after sign-in.
 Orders and the separate `billing-api` service use `ResourceAuthorizer` from
-`resource_auth.py` for introspection, DPoP validation, replay and nonce checks.
+`resource_servers/resource_auth.py` for introspection, DPoP validation, replay and nonce checks.
 Billing serves mock `GET /invoices` data with the `billing:read` scope. Each
 service configures its own client ID, secret, audience, endpoint URL, and Redis
 nonce namespace. The demo continues to call Orders.

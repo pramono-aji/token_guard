@@ -248,6 +248,24 @@ def test_refresh_rotation_and_family_revocation(db, proof_key):
     assert refresh(tokens["refresh_token"], 400, proof=sign_token_proof(proof_key))["error"] == "invalid_grant"
 
 
+def test_expired_refresh_token_is_rejected(db, proof_key):
+    _, family, _, refresh_token = seed_grant(db, proof_key)
+    db.execute(
+        "UPDATE refresh_tokens SET expires_at = issued_at + interval '1 microsecond' WHERE family_id = %s", (family,)
+    )
+    nonce = token_nonce(proof_key)
+    assert refresh(refresh_token, 400, proof=sign_token_proof(proof_key, nonce=nonce))["error"] == "invalid_grant"
+
+
+def test_introspection_rejects_bad_credentials_and_unknown_token():
+    unknown = "tg_at_" + secrets.token_urlsafe(32)
+    bad = base64.b64encode(b"orders-api:wrong-secret").decode("ascii")
+    _, body = call(TG + "/introspect", 401, {"token": unknown},
+                   {"Authorization": "Basic " + bad})
+    assert json.loads(body)["error"] == "invalid_client"
+    assert introspect(unknown) == {"active": False}
+
+
 @pytest.mark.parametrize("policy_change", ["remove_scope", "disable_resource"])
 def test_refresh_rejects_changed_resource_policy_without_consuming_token(db, proof_key, policy_change):
     _, family, _, refresh_token = seed_grant(db, proof_key)
