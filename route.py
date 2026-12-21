@@ -737,6 +737,16 @@ async def exchange_token(request: Request) -> Response:
 
 @app.post("/introspect")
 async def introspect_token(request: Request) -> Response:
+    source_ip = request.client.host if request.client else "unknown"
+    try:
+        retry_after = await rate_limit.consume_token_buckets(
+            redis, [rate_limit.introspect_ip_bucket(source_ip)]
+        )
+    except RedisError:
+        return oidc.oauth_token_error("server_error", "Introspection service unavailable", 503)
+    if retry_after:
+        return rate_limit.rate_limit_response(retry_after, "Too many introspection requests")
+
     authorization = request.headers.getlist("authorization")
     try:
         resource_server = (
@@ -751,6 +761,15 @@ async def introspect_token(request: Request) -> Response:
             content={"error": "invalid_client"},
             headers={"WWW-Authenticate": 'Basic realm="introspection"', "Cache-Control": "no-store"},
         )
+
+    try:
+        retry_after = await rate_limit.consume_token_buckets(
+            redis, [rate_limit.introspect_resource_bucket(resource_server.client_id)]
+        )
+    except RedisError:
+        return oidc.oauth_token_error("server_error", "Introspection service unavailable", 503)
+    if retry_after:
+        return rate_limit.rate_limit_response(retry_after, "Too many introspection requests")
 
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/x-www-form-urlencoded":

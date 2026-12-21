@@ -1,4 +1,4 @@
-"""Redis token-bucket limits for the OAuth token endpoint."""
+"""Redis token-bucket limits for OAuth endpoints."""
 
 from dataclasses import dataclass
 import hashlib
@@ -15,6 +15,10 @@ TOKEN_RATE_LIMIT_CODE_CAPACITY = int(os.environ.get("TOKEN_RATE_LIMIT_CODE_CAPAC
 TOKEN_RATE_LIMIT_CODE_REFILL_PER_SECOND = float(os.environ.get("TOKEN_RATE_LIMIT_CODE_REFILL_PER_SECOND", "1"))
 TOKEN_RATE_LIMIT_REFRESH_CAPACITY = int(os.environ.get("TOKEN_RATE_LIMIT_REFRESH_CAPACITY", "120"))
 TOKEN_RATE_LIMIT_REFRESH_REFILL_PER_SECOND = float(os.environ.get("TOKEN_RATE_LIMIT_REFRESH_REFILL_PER_SECOND", "2"))
+INTROSPECT_RATE_LIMIT_IP_CAPACITY = int(os.environ.get("INTROSPECT_RATE_LIMIT_IP_CAPACITY", "6000"))
+INTROSPECT_RATE_LIMIT_IP_REFILL_PER_SECOND = float(os.environ.get("INTROSPECT_RATE_LIMIT_IP_REFILL_PER_SECOND", "100"))
+INTROSPECT_RATE_LIMIT_RESOURCE_CAPACITY = int(os.environ.get("INTROSPECT_RATE_LIMIT_RESOURCE_CAPACITY", "3000"))
+INTROSPECT_RATE_LIMIT_RESOURCE_REFILL_PER_SECOND = float(os.environ.get("INTROSPECT_RATE_LIMIT_RESOURCE_REFILL_PER_SECOND", "50"))
 
 
 @dataclass(frozen=True)
@@ -93,9 +97,25 @@ def token_rate_bucket(source_ip: str, client_id: str | None = None,
     raise ValueError("Unsupported token grant type for rate limiting")
 
 
+def introspect_ip_bucket(source_ip: str) -> TokenBucket:
+    digest = hashlib.sha256(source_ip.encode("utf-8")).hexdigest()
+    return TokenBucket(f"tg:rate:introspect:ip:{digest}", INTROSPECT_RATE_LIMIT_IP_CAPACITY,
+                       INTROSPECT_RATE_LIMIT_IP_REFILL_PER_SECOND)
+
+
+def introspect_resource_bucket(resource_server_id: str) -> TokenBucket:
+    digest = hashlib.sha256(resource_server_id.encode("utf-8")).hexdigest()
+    return TokenBucket(f"tg:rate:introspect:resource:{digest}", INTROSPECT_RATE_LIMIT_RESOURCE_CAPACITY,
+                       INTROSPECT_RATE_LIMIT_RESOURCE_REFILL_PER_SECOND)
+
+
 def token_rate_limit_response(retry_after: int) -> JSONResponse:
+    return rate_limit_response(retry_after, "Too many token requests")
+
+
+def rate_limit_response(retry_after: int, description: str) -> JSONResponse:
     return JSONResponse(
         status_code=429,
-        content={"error": "rate_limited", "error_description": "Too many token requests"},
+        content={"error": "rate_limited", "error_description": description},
         headers={"Retry-After": str(retry_after), "Cache-Control": "no-store", "Pragma": "no-cache"},
     )

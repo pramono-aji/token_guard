@@ -76,6 +76,7 @@ def pairwise_resource_subject(user_id: UUID, audience: str) -> str:
 
 @dataclass(frozen=True)
 class ResourceServer:
+    client_id: str
     audience: str
     dpop_enabled: bool
     allowed_scopes: frozenset[str]
@@ -122,7 +123,7 @@ def authenticate_resource_server(authorization: str) -> ResourceServer | None:
         ).fetchone()
     if row is None or not hmac.compare_digest(hashlib.sha256(secret).digest(), bytes(row[0])):
         return None
-    return ResourceServer(row[1], row[2], frozenset(row[3]))
+    return ResourceServer(client_id, row[1], row[2], frozenset(row[3]))
 
 
 def introspect_access_token(token: str, resource_server: ResourceServer) -> dict[str, object]:

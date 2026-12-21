@@ -1,6 +1,7 @@
 """Redis token-bucket behavior before wiring it into /token."""
 
 import asyncio
+import base64
 import json
 import os
 import secrets
@@ -11,9 +12,12 @@ import pytest
 from redis import Redis as SyncRedis
 from redis.asyncio import Redis
 
-from rate_limit import TokenBucket, consume_token_buckets, token_rate_bucket
+from rate_limit import (
+    TokenBucket, consume_token_buckets, introspect_ip_bucket,
+    introspect_resource_bucket, token_rate_bucket,
+)
 from test_integration import (
-    TG, browser, call, consent_form, db, proof_key, refresh, seed_grant,
+    BILLING_AUDIENCE, ORDERS_AUDIENCE, TG, browser, call, consent_form, db, introspect, proof_key, refresh, seed_grant,
     sign_token_proof, submit_consent, token_nonce,
 )
 
@@ -39,6 +43,17 @@ def test_token_grants_use_distinct_capacity_and_refill_settings():
     assert code.key != refresh.key
     assert (code.capacity, code.refill_per_second) == (500, 10)
     assert (refresh.capacity, refresh.refill_per_second) == (1000, 20)
+
+
+def test_introspection_buckets_use_separate_settings_and_keys():
+    ip = introspect_ip_bucket("127.0.0.1")
+    orders = introspect_resource_bucket("orders-api")
+    billing = introspect_resource_bucket("billing-api")
+    assert len({ip.key, orders.key, billing.key, token_rate_bucket("127.0.0.1").key}) == 4
+    assert (ip.capacity, ip.refill_per_second) == (20000, 500)
+    assert (orders.capacity, orders.refill_per_second) == (10000, 250)
+    assert billing.capacity == orders.capacity
+    assert "127.0.0.1" not in ip.key and "orders-api" not in orders.key
 
 
 def test_token_buckets_debit_atomically_and_do_not_charge_on_denial():
@@ -94,6 +109,73 @@ def test_token_endpoint_ip_limit_rejects_before_parsing():
             assert int(headers["Retry-After"]) >= 1
         finally:
             redis.delete(key)
+
+
+def test_introspection_ip_limit_counts_failed_authentication_and_refills():
+    source_ip = socket.gethostbyname(socket.gethostname())
+    key = introspect_ip_bucket(source_ip).key
+    url = TG + "/introspect"
+    token = "unknown"
+    form = {"token": token}
+    credentials = base64.b64encode(b"orders-api:wrong-secret").decode("ascii")
+    auth = {"Authorization": f"Basic {credentials}"}
+    with SyncRedis.from_url(os.environ["REDIS_URL"]) as redis:
+        freeze_bucket(redis, key, 1)
+        try:
+            headers, body = call(url, 401, form, auth)
+            assert json.loads(body) == {"error": "invalid_client"}
+            assert headers["WWW-Authenticate"] == 'Basic realm="introspection"'
+
+            remaining = float(redis.hget(key, "tokens"))
+            assert remaining == 0
+            freeze_bucket(redis, key, remaining)
+            headers, body = call(url, 429, form, auth)
+            assert json.loads(body)["error"] == "rate_limited"
+            assert "active" not in json.loads(body)
+            assert int(headers["Retry-After"]) >= 1
+            assert headers["Cache-Control"] == "no-store"
+
+            # Make a second of refill available without waiting on wall-clock timing.
+            seconds, microseconds = redis.time()
+            redis.hset(key, "updated_ms", seconds * 1000 + microseconds // 1000 - 1000)
+            assert introspect(token) == {"active": False}
+        finally:
+            redis.delete(key)
+
+
+@pytest.mark.parametrize("limited", ["orders", "billing"])
+def test_introspection_resource_limits_keep_orders_and_billing_isolated(limited, db, proof_key):
+    other = "billing" if limited == "orders" else "orders"
+    audiences = {"orders": ORDERS_AUDIENCE, "billing": BILLING_AUDIENCE}
+    _, _, limited_token, _ = seed_grant(db, proof_key, audiences[limited], f"{limited}:read")
+    _, _, other_token, _ = seed_grant(db, proof_key, audiences[other], f"{other}:read")
+    client_id = f"{limited}-api"
+    secret = f"integration-{limited}-only"
+    credentials = base64.b64encode(f"{client_id}:{secret}".encode()).decode("ascii")
+    wrong_credentials = base64.b64encode(f"{client_id}:wrong-secret".encode()).decode("ascii")
+    key = introspect_resource_bucket(client_id).key
+    url = TG + "/introspect"
+    form = {"token": limited_token}
+
+    with SyncRedis.from_url(os.environ["REDIS_URL"]) as redis:
+        freeze_bucket(redis, key, 0)
+        try:
+            _, rejected = call(url, 401, form, {"Authorization": f"Basic {wrong_credentials}"})
+            assert json.loads(rejected) == {"error": "invalid_client"}
+
+            headers, body = call(url, 429, form, {"Authorization": f"Basic {credentials}"})
+            assert json.loads(body)["error"] == "rate_limited"
+            assert "active" not in json.loads(body)
+            assert int(headers["Retry-After"]) >= 1
+            assert headers["Cache-Control"] == "no-store"
+
+            allowed = introspect(other_token, f"{other}-api", f"integration-{other}-only")
+            assert allowed["active"] is True
+            assert allowed["aud"] == [audiences[other]]
+        finally:
+            redis.delete(key)
+
+    assert introspect(limited_token, client_id, secret)["active"] is True
 
 
 def test_token_endpoint_client_grant_limits_preserve_code_and_refresh(browser, db, proof_key):
