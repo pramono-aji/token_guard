@@ -7,6 +7,7 @@ from http.client import HTTPException as HTTPTransportError
 import hmac
 import json
 import secrets
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener
 
@@ -62,6 +63,13 @@ class ResourceAuthorizer:
                 details = json.loads(response.read(16_384))
             if not isinstance(details, dict) or type(details.get("active")) is not bool:
                 raise ValueError("Invalid introspection response")
+        except HTTPError as error:
+            with error:
+                retry_after = error.headers.get("Retry-After", "") if error.code == 429 else ""
+            headers = NO_STORE
+            if retry_after.isascii() and retry_after.isdecimal():
+                headers = {**NO_STORE, "Retry-After": retry_after}
+            raise HTTPException(503, "Token validation unavailable", headers=headers) from None
         except (OSError, ValueError, HTTPTransportError):
             raise HTTPException(503, "Token validation unavailable", headers=NO_STORE) from None
         return details

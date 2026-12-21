@@ -141,6 +141,10 @@ async function loadOrders({ accessToken, dpopPrivateJwk }) {
       && /(?:^|\s|,)DPoP\s+error="use_dpop_nonce"(?:\s|,|$)/i.test(response.headers.get("WWW-Authenticate") ?? "")) {
       response = await send(nonce);
     }
+    if (response.status === 503) {
+      const retryAfter = response.headers.get("Retry-After");
+      return { unavailable: true, retryAfter: /^[0-9]+$/.test(retryAfter ?? "") ? retryAfter : null };
+    }
     if (!response.ok) return null;
     const { orders } = await response.json();
     if (!Array.isArray(orders) || orders.some((order) =>
@@ -160,6 +164,7 @@ function renderOrders(orders) {
   if (orders === undefined) return "";
   const heading = "<h2>Orders</h2>";
   if (orders === null) return `${heading}<p>Could not load your orders.</p>`;
+  if (orders.unavailable) return `${heading}<p>Orders are temporarily unavailable. Try again shortly.</p>`;
   if (!orders.length) return `${heading}<p>No orders found.</p>`;
 
   const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -756,7 +761,9 @@ const server = createServer((request, response) => {
           return;
         }
         const orders = ordersAudience ? await loadOrders(session) : undefined;
-        page(response, 200, "Demo account", renderGreeting(session) + renderOrders(orders) + await sessionActions(sessionKey));
+        if (orders?.retryAfter) response.setHeader("Retry-After", orders.retryAfter);
+        page(response, orders?.unavailable ? 503 : 200, "Demo account",
+          renderGreeting(session) + renderOrders(orders) + await sessionActions(sessionKey));
         return;
       }
       if (url.pathname === "/result") {

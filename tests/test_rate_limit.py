@@ -17,14 +17,21 @@ from rate_limit import (
     introspect_resource_bucket, token_rate_bucket,
 )
 from test_integration import (
-    BILLING_AUDIENCE, ORDERS_AUDIENCE, TG, browser, call, consent_form, db, introspect, proof_key, refresh, seed_grant,
-    sign_token_proof, submit_consent, token_nonce,
+    BILLING, BILLING_AUDIENCE, DEMO, ORDERS, ORDERS_AUDIENCE, TG,
+    browser, call, consent_form, db, demo_record, digest, introspect, proof_key, refresh, seed_grant,
+    sign_billing_proof, sign_orders_proof, sign_token_proof, submit_consent, token_nonce,
 )
 
 
 def freeze_bucket(redis, key, tokens):
     redis.hset(key, mapping={"tokens": tokens, "updated_ms": int(time.time() * 1000) + 10_000})
     redis.expire(key, 30)
+
+
+def allow_bucket_refill(redis, key):
+    # Make one second of refill available without waiting on wall-clock timing.
+    seconds, microseconds = redis.time()
+    redis.hset(key, "updated_ms", seconds * 1000 + microseconds // 1000 - 1000)
 
 
 def token_form(grant_type, client_id="integration-demo"):
@@ -135,9 +142,7 @@ def test_introspection_ip_limit_counts_failed_authentication_and_refills():
             assert int(headers["Retry-After"]) >= 1
             assert headers["Cache-Control"] == "no-store"
 
-            # Make a second of refill available without waiting on wall-clock timing.
-            seconds, microseconds = redis.time()
-            redis.hset(key, "updated_ms", seconds * 1000 + microseconds // 1000 - 1000)
+            allow_bucket_refill(redis, key)
             assert introspect(token) == {"active": False}
         finally:
             redis.delete(key)
@@ -176,6 +181,70 @@ def test_introspection_resource_limits_keep_orders_and_billing_isolated(limited,
             redis.delete(key)
 
     assert introspect(limited_token, client_id, secret)["active"] is True
+
+
+@pytest.mark.parametrize("limited", ["orders", "billing"])
+def test_protected_apis_forward_retry_after_and_recover_independently(limited, db, proof_key):
+    other = "billing" if limited == "orders" else "orders"
+    _, _, orders_token, _ = seed_grant(db, proof_key)
+    _, _, billing_token, _ = seed_grant(db, proof_key, BILLING_AUDIENCE, "billing:read")
+    apis = {
+        "orders": (ORDERS + "/orders", orders_token, sign_orders_proof, "orders"),
+        "billing": (BILLING + "/invoices", billing_token, sign_billing_proof, "invoices"),
+    }
+
+    def api_call(api, status, nonce=None):
+        url, token, sign, _ = apis[api]
+        return call(url, status, headers={
+            "Authorization": f"DPoP {token}",
+            "DPoP": sign(proof_key, token, **({"nonce": nonce} if nonce else {})),
+        })
+
+    def assert_api_available(api):
+        headers, _ = api_call(api, 401)
+        assert headers["WWW-Authenticate"] == 'DPoP error="use_dpop_nonce"'
+        _, body = api_call(api, 200, headers["DPoP-Nonce"])
+        assert json.loads(body)[apis[api][3]]
+
+    key = introspect_resource_bucket(f"{limited}-api").key
+    with SyncRedis.from_url(os.environ["REDIS_URL"]) as redis:
+        freeze_bucket(redis, key, 0)
+        try:
+            headers, body = api_call(limited, 503)
+            assert headers["Retry-After"] == "1"
+            assert headers["Cache-Control"] == "no-store"
+            assert json.loads(body) == {"detail": "Token validation unavailable"}
+            assert_api_available(other)
+            allow_bucket_refill(redis, key)
+            assert_api_available(limited)
+        finally:
+            redis.delete(key)
+
+
+def test_demo_keeps_session_during_orders_throttling(db, proof_key):
+    _, _, access_token, refresh_token = seed_grant(db, proof_key)
+    cookie = secrets.token_urlsafe(32)
+    session_key = "tg:demo:session:" + digest(cookie).hexdigest()
+    session = demo_record(session_key, access_token, refresh_token, proof_key).encode()
+    bucket_key = introspect_resource_bucket("orders-api").key
+    demo_headers = {"Cookie": f"tg_demo_session={cookie}"}
+    with SyncRedis.from_url(os.environ["REDIS_URL"]) as redis:
+        redis.set(session_key, session, ex=120)
+        freeze_bucket(redis, bucket_key, 0)
+        try:
+            headers, body = call(DEMO + "/orders", 503, headers=demo_headers)
+            assert headers["Retry-After"] == "1"
+            assert "Set-Cookie" not in headers
+            assert b"Orders are temporarily unavailable" in body
+            assert b"Sign out" in body and b"ORD-1001" not in body
+            assert redis.get(session_key) == session
+
+            allow_bucket_refill(redis, bucket_key)
+            _, body = call(DEMO + "/orders", 200, headers=demo_headers)
+            assert b"ORD-1001" in body and b"Sign out" in body
+            assert redis.get(session_key) == session
+        finally:
+            redis.delete(session_key, bucket_key)
 
 
 def test_token_endpoint_client_grant_limits_preserve_code_and_refresh(browser, db, proof_key):
